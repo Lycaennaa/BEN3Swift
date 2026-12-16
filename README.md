@@ -16,7 +16,7 @@ A native macOS port of the public BEN3 hypothesis generator, with no Python, Cor
     distill swift build -c release
     distill swift test
 
-Requires macOS 15 or newer and a Mac with an available Metal device.
+Requires macOS 14 or newer and a Mac with an available Metal device.
 
 ## Usage
 
