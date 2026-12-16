@@ -1,6 +1,6 @@
 # BEN3 Native
 
-A native macOS port of the public BEN3 hypothesis generator, with no Python, Core ML, or MPSGraph runtime. Compute runs directly on Metal compute shaders plus Metal Performance Shaders (MPS) GEMM and convolution kernels; ImageIO and Accelerate handle image preparation.
+A native macOS port of [BEN3](https://backgrounderase.com/research/ben3), with no Python, Core ML, or MPSGraph runtime. Compute runs directly on Metal compute shaders plus Metal Performance Shaders (MPS) GEMM and convolution kernels; ImageIO and Accelerate handle image preparation.
 
 ## Ported
 
