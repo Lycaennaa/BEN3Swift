@@ -1,0 +1,601 @@
+import Accelerate
+import Foundation
+import Metal
+import MetalPerformanceShaders
+
+/// Transforms DPT decoder checkpoint weights into execution-ready Conv2D kernels:
+/// - Folds BatchNorm2D affine/statistics parameters into preceding Conv2D weights and biases.
+/// - Remaps stride==kernelSize ConvTranspose2D weights to 1x1 Conv2D + PixelShuffle.
+/// - Remaps 4x4 stride-2 pad-1 ConvTranspose2D weights to 3x3 Conv2D + PixelShuffle.
+/// - Builds `MPSCNNConvolution` (FP16/mixed) or OIHW FP32 weight buffers without `MPSGraph`.
+final class DPTWeightPreparer {
+    struct PreparedConv {
+        let cout: Int
+        let cin: Int
+        let kernelSize: Int
+        let stride: Int
+        let pad: Int
+        let applyRelu: Bool
+        /// Non-nil for FP16/mixed (`MPSCNNConvolution`).
+        let mpsConv: MPSCNNConvolution?
+        /// Non-nil for exact FP32 (`OIHW` `[cout, cin*k*k]` + optional FP32 bias).
+        let fp32Weight: MTLBuffer?
+        let fp32Bias: MTLBuffer?
+
+        func purge() {
+            if let w = fp32Weight { MetalRuntime.purgeBufferIfStandalone(w) }
+            if let b = fp32Bias { MetalRuntime.purgeBufferIfStandalone(b) }
+        }
+    }
+
+    private final class HalfConvDataSource: NSObject, MPSCNNConvolutionDataSource {
+        let desc: MPSCNNConvolutionDescriptor
+        let weightsPtr: UnsafeMutablePointer<Float16>
+        let biasPtr: UnsafeMutablePointer<Float>?
+
+        init(
+            cin: Int,
+            cout: Int,
+            kernelSize: Int,
+            stride: Int,
+            applyRelu: Bool,
+            weightsPtr: UnsafeMutablePointer<Float16>,
+            biasPtr: UnsafeMutablePointer<Float>?
+        ) {
+            let d = MPSCNNConvolutionDescriptor(
+                kernelWidth: kernelSize,
+                kernelHeight: kernelSize,
+                inputFeatureChannels: cin,
+                outputFeatureChannels: cout
+            )
+            d.strideInPixelsX = stride
+            d.strideInPixelsY = stride
+            if applyRelu {
+                d.fusedNeuronDescriptor = MPSNNNeuronDescriptor.cnnNeuronDescriptor(with: .reLU, a: 0)
+            }
+            self.desc = d
+            self.weightsPtr = weightsPtr
+            self.biasPtr = biasPtr
+            super.init()
+        }
+
+        func dataType() -> MPSDataType { .float16 }
+        func descriptor() -> MPSCNNConvolutionDescriptor { desc }
+        func weights() -> UnsafeMutableRawPointer { UnsafeMutableRawPointer(weightsPtr) }
+        func biasTerms() -> UnsafeMutablePointer<Float>? { biasPtr }
+        func load() -> Bool { true }
+        func purge() {}
+        func label() -> String? { "ben3_conv" }
+        func copy(with zone: NSZone? = nil) -> Any { self }
+    }
+
+    private let runtime: MetalRuntime
+    private let weights: BEN3WeightStore
+
+    init(runtime: MetalRuntime, weights: BEN3WeightStore) {
+        self.runtime = runtime
+        self.weights = weights
+    }
+
+    // MARK: - Conv Builders (Direct, Folded BN, and Remapped ConvTranspose)
+
+    func makeConv(
+        weightName: String,
+        biasName: String?,
+        outChannelRange: Range<Int>? = nil,
+        stride: Int = 1,
+        pad: Int? = nil,
+        applyRelu: Bool = false
+    ) throws -> PreparedConv {
+        switch weights.backing {
+        case .packed(let pack):
+            return try makePackedConv(
+                weightName: weightName,
+                biasName: biasName,
+                outChannelRange: outChannelRange,
+                stride: stride,
+                pad: pad,
+                applyRelu: applyRelu,
+                pack: pack
+            )
+
+        case .pytorch(_, _, let payloadLoader, let tensorsByName):
+            guard let wDesc = tensorsByName[weightName], wDesc.shape.count == 4 else {
+                throw DPTDecoder.DecoderError.missingTensor(weightName)
+            }
+            let fullCout = wDesc.shape[0]
+            let cin = wDesc.shape[1]
+            let k = wDesc.shape[2]
+            guard wDesc.shape[3] == k else { throw DPTDecoder.DecoderError.invalidTensorShape(weightName) }
+            let range = outChannelRange ?? (0..<fullCout)
+            let cout = range.count
+            let actualPad = pad ?? (k == 3 ? 1 : 0)
+
+            var biasFloats: [Float]? = nil
+            if let biasName {
+                let fullBias = try readFloatVector(name: biasName, expected: fullCout)
+                biasFloats = Array(fullBias[range])
+            }
+
+            let perOutCount = cin * k * k
+            return try payloadLoader.withTensorBytes(for: wDesc) { raw in
+                guard raw.count == fullCout * perOutCount * MemoryLayout<Float>.size, let base = raw.baseAddress else {
+                    throw DPTDecoder.DecoderError.invalidTensorShape(weightName)
+                }
+                let src = base.assumingMemoryBound(to: Float.self).advanced(by: range.lowerBound * perOutCount)
+                return try buildPreparedConv(
+                    oihwFloat32: src,
+                    bias: biasFloats,
+                    cout: cout,
+                    cin: cin,
+                    kernelSize: k,
+                    stride: stride,
+                    pad: actualPad,
+                    applyRelu: applyRelu
+                )
+            }
+        }
+    }
+
+    func makeFoldedConv(
+        prefix: String,
+        applyRelu: Bool = false
+    ) throws -> PreparedConv {
+        switch weights.backing {
+        case .packed(let pack):
+            return try makePackedConv(
+                weightName: "\(prefix).weight",
+                biasName: "\(prefix).bias",
+                outChannelRange: nil,
+                stride: 1,
+                pad: nil,
+                applyRelu: applyRelu,
+                pack: pack
+            )
+
+        case .pytorch(_, _, let payloadLoader, let tensorsByName):
+            let parts = prefix.split(separator: ".")
+            guard let convToken = parts.last, convToken == "conv1" || convToken == "conv2" else {
+                throw DPTDecoder.DecoderError.missingTensor(prefix)
+            }
+            let unitPrefix = parts.dropLast().joined(separator: ".")
+            let bnPrefix = "\(unitPrefix).\(convToken == "conv1" ? "bn1" : "bn2")"
+
+            guard let wDesc = tensorsByName["\(prefix).weight"], wDesc.shape.count == 4 else {
+                throw DPTDecoder.DecoderError.missingTensor("\(prefix).weight")
+            }
+            let cout = wDesc.shape[0]
+            let cin = wDesc.shape[1]
+            let k = wDesc.shape[2]
+            let perChannelCount = cin * k * k
+
+            let convBias = try readFloatVector(name: "\(prefix).bias", expected: cout)
+            let mean = try readFloatVector(name: "\(bnPrefix).running_mean", expected: cout)
+            let variance = try readFloatVector(name: "\(bnPrefix).running_var", expected: cout)
+            let gamma = try readFloatVector(name: "\(bnPrefix).weight", expected: cout)
+            let beta = try readFloatVector(name: "\(bnPrefix).bias", expected: cout)
+
+            let (scales, foldedBias) = Self.foldBatchNormParameters(
+                convBias: convBias, runningMean: mean, runningVar: variance, gamma: gamma, beta: beta
+            )
+
+            return try payloadLoader.withTensorBytes(for: wDesc) { raw in
+                guard raw.count == cout * perChannelCount * MemoryLayout<Float>.size, let base = raw.baseAddress else {
+                    throw DPTDecoder.DecoderError.invalidTensorShape(wDesc.name)
+                }
+                return try MetalRuntime.withTransientPageBuffer(count: cout * perChannelCount) { (foldedPtr: UnsafeMutablePointer<Float>) in
+                    Self.scaleWeightChannels(
+                        source: base.assumingMemoryBound(to: Float.self),
+                        destination: foldedPtr,
+                        scales: scales,
+                        perChannelCount: perChannelCount
+                    )
+                    return try buildPreparedConv(
+                        oihwFloat32: foldedPtr,
+                        bias: foldedBias,
+                        cout: cout,
+                        cin: cin,
+                        kernelSize: k,
+                        stride: 1,
+                        pad: k == 3 ? 1 : 0,
+                        applyRelu: applyRelu
+                    )
+                }
+            }
+        }
+    }
+
+    func makeResizePixelShuffleConv(
+        weightName: String,
+        stride s: Int
+    ) throws -> PreparedConv {
+        switch weights.backing {
+        case .packed(let pack):
+            return try makePackedConv(
+                weightName: weightName,
+                biasName: nil,
+                outChannelRange: nil,
+                stride: 1,
+                pad: 0,
+                applyRelu: false,
+                pack: pack
+            )
+
+        case .pytorch(_, _, let payloadLoader, let tensorsByName):
+            guard let desc = tensorsByName[weightName], desc.shape.count == 4,
+                  desc.shape[2] == s, desc.shape[3] == s else {
+                throw DPTDecoder.DecoderError.invalidTensorShape(weightName)
+            }
+            let cin = desc.shape[0]
+            let cout = desc.shape[1]
+            let outChannels1x1 = cout * s * s
+            let total = outChannels1x1 * cin
+
+            return try payloadLoader.withTensorBytes(for: desc) { raw in
+                guard raw.count == total * MemoryLayout<Float>.size, let base = raw.baseAddress else {
+                    throw DPTDecoder.DecoderError.invalidTensorShape(weightName)
+                }
+                return try MetalRuntime.withTransientPageBuffer(count: total) { (remappedPtr: UnsafeMutablePointer<Float>) in
+                    Self.remapStrideKernelConvTranspose(
+                        source: base.assumingMemoryBound(to: Float.self),
+                        destination: remappedPtr,
+                        cin: cin,
+                        cout: cout,
+                        stride: s
+                    )
+                    return try buildPreparedConv(
+                        oihwFloat32: remappedPtr,
+                        bias: nil,
+                        cout: outChannels1x1,
+                        cin: cin,
+                        kernelSize: 1,
+                        stride: 1,
+                        pad: 0,
+                        applyRelu: false
+                    )
+                }
+            }
+        }
+    }
+
+    func makeUpsample3x3Conv(weightName: String) throws -> PreparedConv {
+        switch weights.backing {
+        case .packed(let pack):
+            return try makePackedConv(
+                weightName: weightName,
+                biasName: nil,
+                outChannelRange: nil,
+                stride: 1,
+                pad: 1,
+                applyRelu: false,
+                pack: pack
+            )
+
+        case .pytorch(_, _, let payloadLoader, let tensorsByName):
+            guard let desc = tensorsByName[weightName], desc.shape == [128, 64, 4, 4] else {
+                throw DPTDecoder.DecoderError.invalidTensorShape(weightName)
+            }
+            let cin = 128, cout = 64
+            let total = cout * 4 * cin * 9
+            return try payloadLoader.withTensorBytes(for: desc) { raw in
+                guard raw.count == cin * cout * 16 * MemoryLayout<Float>.size, let base = raw.baseAddress else {
+                    throw DPTDecoder.DecoderError.invalidTensorShape(weightName)
+                }
+                return try MetalRuntime.withTransientPageBuffer(count: total) { (remappedPtr: UnsafeMutablePointer<Float>) in
+                    Self.remapConvTranspose4x4S2P1To3x3(
+                        source: base.assumingMemoryBound(to: Float.self),
+                        destination: remappedPtr,
+                        cin: cin,
+                        cout: cout
+                    )
+                    return try buildPreparedConv(
+                        oihwFloat32: remappedPtr,
+                        bias: nil,
+                        cout: cout * 4,
+                        cin: cin,
+                        kernelSize: 3,
+                        stride: 1,
+                        pad: 1,
+                        applyRelu: false
+                    )
+                }
+            }
+        }
+    }
+
+    func readFloatVector(name: String, expected: Int) throws -> [Float] {
+        try weights.readFloatVector(named: name, expected: expected)
+    }
+
+    func makeFloatBuffer(name: String, expected: Int) throws -> MTLBuffer {
+        let values = try readFloatVector(name: name, expected: expected)
+        let buf = try runtime.makeSharedBuffer(byteLength: expected * MemoryLayout<Float>.size)
+        values.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            memcpy(buf.contents(), base, raw.count)
+        }
+        return buf
+    }
+
+    // MARK: - Internal Builders
+
+    /// Builds an `MPSCNNConvolution` directly from a pre-packed `.ben3` `dptOHWI` tensor.
+    /// For FP16 packs, passes the memory-mapped pointer directly with zero CPU staging or conversion.
+    private func makePackedConv(
+        weightName: String,
+        biasName: String?,
+        outChannelRange: Range<Int>?,
+        stride: Int,
+        pad: Int?,
+        applyRelu: Bool,
+        pack: BEN3PackFile
+    ) throws -> PreparedConv {
+        guard let entry = pack.entriesByName[weightName],
+              entry.layout == .dptOHWI,
+              entry.shape.count == 4 else {
+            throw DPTDecoder.DecoderError.missingTensor(weightName)
+        }
+        let fullCout = entry.shape[0]
+        let cin = entry.shape[1]
+        let k = entry.shape[2]
+        guard entry.shape[3] == k else { throw DPTDecoder.DecoderError.invalidTensorShape(weightName) }
+        let range = outChannelRange ?? (0..<fullCout)
+        let cout = range.count
+        let actualPad = pad ?? (k == 3 ? 1 : 0)
+
+        var biasFloats: [Float]? = nil
+        if let biasName {
+            let fullBias = try readFloatVector(name: biasName, expected: fullCout)
+            biasFloats = Array(fullBias[range])
+        }
+
+        let perOut = cin * k * k
+        switch entry.encoding {
+        case .float16:
+            let byteStart = entry.dataOffset + range.lowerBound * perOut * MemoryLayout<Float16>.size
+            let byteCount = cout * perOut * MemoryLayout<Float16>.size
+            let raw = pack.rawSlice(offset: byteStart, length: byteCount)
+            guard let base = raw.baseAddress else {
+                throw DPTDecoder.DecoderError.invalidTensorShape(weightName)
+            }
+            let ohwiHalf = UnsafeMutableRawPointer(mutating: base).assumingMemoryBound(to: Float16.self)
+            return buildMPSHalfConv(
+                ohwiHalf: ohwiHalf,
+                bias: biasFloats,
+                cout: cout,
+                cin: cin,
+                kernelSize: k,
+                stride: stride,
+                pad: actualPad,
+                applyRelu: applyRelu
+            )
+
+        case .int8PerChannel:
+            let qByteStart = entry.dataOffset + range.lowerBound * perOut
+            let qByteCount = cout * perOut
+            let groupsPerRow = BEN3PackFile.int8GroupsPerRow(innerCount: perOut)
+            let sByteStart = entry.scaleOffset + range.lowerBound * groupsPerRow * MemoryLayout<Float>.size
+            let sByteCount = cout * groupsPerRow * MemoryLayout<Float>.size
+            let qRaw = pack.rawSlice(offset: qByteStart, length: qByteCount)
+            let sRaw = pack.rawSlice(offset: sByteStart, length: sByteCount)
+            guard let qBase = qRaw.baseAddress, let sBase = sRaw.baseAddress else {
+                throw DPTDecoder.DecoderError.invalidTensorShape(weightName)
+            }
+            return try MetalRuntime.withTransientPageBuffer(count: cout * perOut) { (ohwiHalf: UnsafeMutablePointer<Float16>) in
+                BEN3PackFile.dequantizePerChannelInt8ToFloat16(
+                    srcInt8: qBase.assumingMemoryBound(to: Int8.self),
+                    scales: sBase.assumingMemoryBound(to: Float.self),
+                    outerCount: cout,
+                    innerCount: perOut,
+                    dstFloat16: ohwiHalf
+                )
+                return buildMPSHalfConv(
+                    ohwiHalf: ohwiHalf,
+                    bias: biasFloats,
+                    cout: cout,
+                    cin: cin,
+                    kernelSize: k,
+                    stride: stride,
+                    pad: actualPad,
+                    applyRelu: applyRelu
+                )
+            }
+
+        case .float32:
+            throw DPTDecoder.DecoderError.invalidTensorType(weightName)
+        }
+    }
+
+    private func buildPreparedConv(
+        oihwFloat32: UnsafePointer<Float>,
+        bias: [Float]?,
+        cout: Int,
+        cin: Int,
+        kernelSize k: Int,
+        stride: Int,
+        pad: Int,
+        applyRelu: Bool
+    ) throws -> PreparedConv {
+        let totalCount = cout * cin * k * k
+        if runtime.precision == .fp32 {
+            let wBuf = try runtime.makeSharedBuffer(byteLength: totalCount * MemoryLayout<Float>.size)
+            memcpy(wBuf.contents(), oihwFloat32, totalCount * MemoryLayout<Float>.size)
+            var bBuf: MTLBuffer? = nil
+            if let bias {
+                let buf = try runtime.makeSharedBuffer(byteLength: cout * MemoryLayout<Float>.size)
+                bias.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    memcpy(buf.contents(), base, raw.count)
+                }
+                bBuf = buf
+            }
+            return PreparedConv(
+                cout: cout, cin: cin, kernelSize: k, stride: stride, pad: pad, applyRelu: applyRelu,
+                mpsConv: nil, fp32Weight: wBuf, fp32Bias: bBuf
+            )
+        }
+
+        // FP16 and mixed modes use Apple MPSCNNConvolution (OHWI Float16 weights + Float32 bias).
+        return try MetalRuntime.withTransientPageBuffer(count: totalCount) { (ohwiHalf: UnsafeMutablePointer<Float16>) in
+            if k == 1 {
+                try MetalRuntime.convertFloat32ToFloat16(source: oihwFloat32, destination: ohwiHalf, count: totalCount)
+            } else {
+                Self.transposeOIHWToOHWIFloat16(
+                    source: oihwFloat32,
+                    destination: ohwiHalf,
+                    cout: cout,
+                    cin: cin,
+                    kernelArea: k * k
+                )
+            }
+            return buildMPSHalfConv(
+                ohwiHalf: ohwiHalf,
+                bias: bias,
+                cout: cout,
+                cin: cin,
+                kernelSize: k,
+                stride: stride,
+                pad: pad,
+                applyRelu: applyRelu
+            )
+        }
+    }
+
+    private func buildMPSHalfConv(
+        ohwiHalf: UnsafeMutablePointer<Float16>,
+        bias: [Float]?,
+        cout: Int,
+        cin: Int,
+        kernelSize k: Int,
+        stride: Int,
+        pad: Int,
+        applyRelu: Bool
+    ) -> PreparedConv {
+        let conv: MPSCNNConvolution
+        if var biasCopy = bias {
+            conv = biasCopy.withUnsafeMutableBufferPointer { bBuf -> MPSCNNConvolution in
+                let ds = HalfConvDataSource(
+                    cin: cin, cout: cout, kernelSize: k, stride: stride, applyRelu: applyRelu,
+                    weightsPtr: ohwiHalf, biasPtr: bBuf.baseAddress
+                )
+                return MPSCNNConvolution(device: runtime.device, weights: ds)
+            }
+        } else {
+            let ds = HalfConvDataSource(
+                cin: cin, cout: cout, kernelSize: k, stride: stride, applyRelu: applyRelu,
+                weightsPtr: ohwiHalf, biasPtr: nil
+            )
+            conv = MPSCNNConvolution(device: runtime.device, weights: ds)
+        }
+        conv.edgeMode = .zero
+        conv.offset = MPSOffset(x: 0, y: 0, z: 0)
+        conv.accumulatorPrecisionOption = .float
+        return PreparedConv(
+            cout: cout, cin: cin, kernelSize: k, stride: stride, pad: pad, applyRelu: applyRelu,
+            mpsConv: conv, fp32Weight: nil, fp32Bias: nil
+        )
+    }
+
+    // MARK: - Pure Mathematical Transforms (Unit-Testable)
+
+    static func transposeOIHWToOHWIFloat16(
+        source: UnsafePointer<Float>,
+        destination: UnsafeMutablePointer<Float16>,
+        cout: Int,
+        cin: Int,
+        kernelArea k2: Int
+    ) {
+        let perOut = cin * k2
+        DispatchQueue.concurrentPerform(iterations: cout) { co in
+            let srcOut = source.advanced(by: co * perOut)
+            let dstOut = destination.advanced(by: co * perOut)
+            for p in 0..<k2 {
+                let dstRow = dstOut.advanced(by: p * cin)
+                for ci in 0..<cin {
+                    dstRow[ci] = Float16(srcOut[ci * k2 + p])
+                }
+            }
+        }
+    }
+
+    static func foldBatchNormParameters(
+        convBias: [Float],
+        runningMean: [Float],
+        runningVar: [Float],
+        gamma: [Float],
+        beta: [Float],
+        epsilon: Double = 1e-5
+    ) -> (scales: [Float], foldedBias: [Float]) {
+        let count = convBias.count
+        var scales = [Float](repeating: 0, count: count)
+        var foldedBias = [Float](repeating: 0, count: count)
+        for c in 0..<count {
+            let scale = Double(gamma[c]) / sqrt(Double(runningVar[c]) + epsilon)
+            scales[c] = Float(scale)
+            foldedBias[c] = Float((Double(convBias[c]) - Double(runningMean[c])) * scale + Double(beta[c]))
+        }
+        return (scales, foldedBias)
+    }
+
+    static func scaleWeightChannels(
+        source: UnsafePointer<Float>,
+        destination: UnsafeMutablePointer<Float>,
+        scales: [Float],
+        perChannelCount: Int
+    ) {
+        for c in 0..<scales.count {
+            var s = scales[c]
+            let offset = c * perChannelCount
+            vDSP_vsmul(source.advanced(by: offset), 1, &s, destination.advanced(by: offset), 1, vDSP_Length(perChannelCount))
+        }
+    }
+
+    static func remapStrideKernelConvTranspose(
+        source: UnsafePointer<Float>,
+        destination: UnsafeMutablePointer<Float>,
+        cin: Int,
+        cout: Int,
+        stride s: Int
+    ) {
+        for co in 0..<cout {
+            for ky in 0..<s {
+                for kx in 0..<s {
+                    let oc = co * s * s + ky * s + kx
+                    let dstRow = destination.advanced(by: oc * cin)
+                    for ci in 0..<cin {
+                        dstRow[ci] = source[((ci * cout + co) * s + ky) * s + kx]
+                    }
+                }
+            }
+        }
+    }
+
+    static func remapConvTranspose4x4S2P1To3x3(
+        source: UnsafePointer<Float>,
+        destination: UnsafeMutablePointer<Float>,
+        cin: Int,
+        cout: Int
+    ) {
+        memset(destination, 0, cout * 4 * cin * 9 * MemoryLayout<Float>.size)
+        for co in 0..<cout {
+            for dy in 0..<2 {
+                for dx in 0..<2 {
+                    let oc = co * 4 + dy * 2 + dx
+                    for ci in 0..<cin {
+                        let srcBase = ((ci * cout + co) * 4) * 4
+                        let dstBase = (oc * cin + ci) * 9
+                        for ry in 0..<3 {
+                            let ky = dy + 1 - 2 * (ry - 1)
+                            guard ky >= 0 && ky < 4 else { continue }
+                            for rx in 0..<3 {
+                                let kx = dx + 1 - 2 * (rx - 1)
+                                guard kx >= 0 && kx < 4 else { continue }
+                                destination[dstBase + ry * 3 + rx] = source[srcBase + ky * 4 + kx]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

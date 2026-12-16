@@ -1,0 +1,352 @@
+import Accelerate
+import CoreGraphics
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+
+/// 8-bit sRGB color used for solid background replacement during cutout compositing.
+public struct BEN3RGBColor: Equatable, Sendable {
+    public let r: UInt8
+    public let g: UInt8
+    public let b: UInt8
+
+    public init(r: UInt8, g: UInt8, b: UInt8) {
+        self.r = r
+        self.g = g
+        self.b = b
+    }
+
+    public static let white = BEN3RGBColor(r: 255, g: 255, b: 255)
+    public static let black = BEN3RGBColor(r: 0, g: 0, b: 0)
+
+    /// Parses `#RRGGBB`, `RRGGBB`, `#RGB`, or common CSS color names (e.g. `white`, `black`, `green`).
+    public static func parse(_ text: String) -> BEN3RGBColor? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch trimmed {
+        case "white": return BEN3RGBColor(r: 255, g: 255, b: 255)
+        case "black": return BEN3RGBColor(r: 0, g: 0, b: 0)
+        case "red": return BEN3RGBColor(r: 255, g: 0, b: 0)
+        case "green": return BEN3RGBColor(r: 0, g: 255, b: 0)
+        case "blue": return BEN3RGBColor(r: 0, g: 0, b: 255)
+        case "gray", "grey": return BEN3RGBColor(r: 128, g: 128, b: 128)
+        case "cyan": return BEN3RGBColor(r: 0, g: 255, b: 255)
+        case "magenta": return BEN3RGBColor(r: 255, g: 0, b: 255)
+        case "yellow": return BEN3RGBColor(r: 255, g: 255, b: 0)
+        default: break
+        }
+
+        let hex = trimmed.hasPrefix("#") ? String(trimmed.dropFirst()) : trimmed
+        if hex.count == 3 {
+            let chars = Array(hex)
+            guard let r = UInt8(String([chars[0], chars[0]]), radix: 16),
+                  let g = UInt8(String([chars[1], chars[1]]), radix: 16),
+                  let b = UInt8(String([chars[2], chars[2]]), radix: 16) else {
+                return nil
+            }
+            return BEN3RGBColor(r: r, g: g, b: b)
+        }
+        guard hex.count == 6, let value = UInt32(hex, radix: 16) else {
+            return nil
+        }
+        return BEN3RGBColor(
+            r: UInt8((value >> 16) & 0xFF),
+            g: UInt8((value >> 8) & 0xFF),
+            b: UInt8(value & 0xFF)
+        )
+    }
+}
+
+/// Resizes predicted masks to native image resolutions, removes background color spill along
+/// semi-transparent foreground edges, and composites transparent RGBA or solid-background cutouts.
+public enum ImageCompositor {
+    public enum CompositorError: Error, CustomStringConvertible {
+        case invalidDimensions
+        case resizeFailed(Int)
+        case blurFailed(Int)
+        case formatDoesNotSupportAlpha(String)
+        case couldNotCreateImage
+        case couldNotWriteImage
+
+        public var description: String {
+            switch self {
+            case .invalidDimensions:
+                return "Image or mask byte buffer does not match its declared dimensions."
+            case .resizeFailed(let code):
+                return "Accelerate mask resize failed with code \(code)."
+            case .blurFailed(let code):
+                return "Accelerate edge decontamination failed with code \(code)."
+            case .formatDoesNotSupportAlpha(let format):
+                return "\(format) does not support transparency; use .png/.heic or pass --background #RRGGBB."
+            case .couldNotCreateImage:
+                return "Could not create a CGImage for the composited cutout."
+            case .couldNotWriteImage:
+                return "ImageIO could not write the composited image."
+            }
+        }
+    }
+
+    /// Resizes an 8-bit grayscale mask using high-quality Accelerate resampling.
+    public static func resizeMask(
+        _ maskBytes: Data,
+        fromWidth: Int,
+        fromHeight: Int,
+        toWidth: Int,
+        toHeight: Int
+    ) throws -> Data {
+        let (srcCount, srcOverflow) = fromWidth.multipliedReportingOverflow(by: fromHeight)
+        let (dstCount, dstOverflow) = toWidth.multipliedReportingOverflow(by: toHeight)
+        guard !srcOverflow, !dstOverflow,
+              fromWidth > 0, fromHeight > 0, toWidth > 0, toHeight > 0,
+              maskBytes.count == srcCount else {
+            throw CompositorError.invalidDimensions
+        }
+        if fromWidth == toWidth && fromHeight == toHeight {
+            return maskBytes
+        }
+
+        var output = Data(count: dstCount)
+        let err: vImage_Error = maskBytes.withUnsafeBytes { srcRaw in
+            output.withUnsafeMutableBytes { dstRaw in
+                guard let srcBase = srcRaw.baseAddress, let dstBase = dstRaw.baseAddress else {
+                    return kvImageMemoryAllocationError
+                }
+                var src = vImage_Buffer(
+                    data: UnsafeMutableRawPointer(mutating: srcBase),
+                    height: vImagePixelCount(fromHeight),
+                    width: vImagePixelCount(fromWidth),
+                    rowBytes: fromWidth
+                )
+                var dst = vImage_Buffer(
+                    data: dstBase,
+                    height: vImagePixelCount(toHeight),
+                    width: vImagePixelCount(toWidth),
+                    rowBytes: toWidth
+                )
+                return vImageScale_Planar8(&src, &dst, nil, vImage_Flags(kvImageHighQualityResampling))
+            }
+        }
+        guard err == kvImageNoError else {
+            throw CompositorError.resizeFailed(err)
+        }
+        return output
+    }
+
+    /// Suppresses background color bleed on semi-transparent boundary pixels (hair, fur, feathers)
+    /// by propagating nearby high-confidence (`alpha^2`-weighted) foreground colors via a two-pass
+    /// Accelerate box blur. Opaque interior pixels (`alpha == 255`) remain bit-exact.
+    public static func decontaminateForeground(
+        rgba8: UnsafeMutablePointer<UInt8>,
+        mask: UnsafePointer<UInt8>,
+        width: Int,
+        height: Int
+    ) throws {
+        let (pixelCount, overflow) = width.multipliedReportingOverflow(by: height)
+        guard !overflow, width > 0, height > 0 else {
+            throw CompositorError.invalidDimensions
+        }
+        let (byteCount, byteOverflow) = pixelCount.multipliedReportingOverflow(by: 4)
+        guard !byteOverflow else {
+            throw CompositorError.invalidDimensions
+        }
+        let kernel = UInt32(max(3, min(31, ((min(width, height) / 80) | 1))))
+        let rowBytes = width * 4
+
+        try MetalRuntime.withTransientPageBuffer(count: byteCount) { (bufA: UnsafeMutablePointer<UInt8>) in
+            try MetalRuntime.withTransientPageBuffer(count: byteCount) { (bufB: UnsafeMutablePointer<UInt8>) in
+                for i in 0..<pixelCount {
+                    let a = Int(mask[i])
+                    let w = (a * a + 127) / 255
+                    let base = i << 2
+                    bufA[base] = UInt8((Int(rgba8[base]) * w + 127) / 255)
+                    bufA[base &+ 1] = UInt8((Int(rgba8[base &+ 1]) * w + 127) / 255)
+                    bufA[base &+ 2] = UInt8((Int(rgba8[base &+ 2]) * w + 127) / 255)
+                    bufA[base &+ 3] = UInt8(w)
+                }
+
+                var vA = vImage_Buffer(data: bufA, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: rowBytes)
+                var vB = vImage_Buffer(data: bufB, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: rowBytes)
+                let flags = vImage_Flags(kvImageEdgeExtend)
+                let err1 = vImageBoxConvolve_ARGB8888(&vA, &vB, nil, 0, 0, kernel, kernel, nil, flags)
+                guard err1 == kvImageNoError else { throw CompositorError.blurFailed(err1) }
+                let err2 = vImageBoxConvolve_ARGB8888(&vB, &vA, nil, 0, 0, kernel, kernel, nil, flags)
+                guard err2 == kvImageNoError else { throw CompositorError.blurFailed(err2) }
+
+                for i in 0..<pixelCount {
+                    let a = Int(mask[i])
+                    if a == 255 { continue }
+                    let base = i << 2
+                    if a == 0 {
+                        rgba8[base] = 0
+                        rgba8[base &+ 1] = 0
+                        rgba8[base &+ 2] = 0
+                        continue
+                    }
+                    let bw = Int(bufA[base &+ 3])
+                    guard bw > 0 else { continue }
+                    let half = bw >> 1
+                    let fR = min(255, (Int(bufA[base]) * 255 + half) / bw)
+                    let fG = min(255, (Int(bufA[base &+ 1]) * 255 + half) / bw)
+                    let fB = min(255, (Int(bufA[base &+ 2]) * 255 + half) / bw)
+
+                    let alphaF = Float(a) / 255.0
+                    let conf = min(1.0, Float(bw) / 16.0)
+                    let strength = (1.0 - alphaF) * conf
+                    let keep = 1.0 - strength
+                    rgba8[base] = UInt8(clamping: Int((Float(rgba8[base]) * keep + Float(fR) * strength).rounded()))
+                    rgba8[base &+ 1] = UInt8(clamping: Int((Float(rgba8[base &+ 1]) * keep + Float(fG) * strength).rounded()))
+                    rgba8[base &+ 2] = UInt8(clamping: Int((Float(rgba8[base &+ 2]) * keep + Float(fB) * strength).rounded()))
+                }
+            }
+        }
+    }
+
+    /// Produces a straight RGBA8 cutout buffer (transparent when `background == nil`, or blended
+    /// onto a solid RGB background when `background` is provided).
+    public static func compositeCutout(
+        sourceRGBA8: Data,
+        mask: Data,
+        width: Int,
+        height: Int,
+        background: BEN3RGBColor?,
+        decontaminate: Bool
+    ) throws -> Data {
+        var result = sourceRGBA8
+        try compositeCutoutInPlace(
+            rgba8: &result,
+            mask: mask,
+            width: width,
+            height: height,
+            background: background,
+            decontaminate: decontaminate
+        )
+        return result
+    }
+
+    /// In-place variant of `compositeCutout` that avoids cloning large 4K+ RGBA8 image buffers.
+    public static func compositeCutoutInPlace(
+        rgba8: inout Data,
+        mask: Data,
+        width: Int,
+        height: Int,
+        background: BEN3RGBColor?,
+        decontaminate: Bool
+    ) throws {
+        let (pixelCount, overflow) = width.multipliedReportingOverflow(by: height)
+        let (byteCount, byteOverflow) = pixelCount.multipliedReportingOverflow(by: 4)
+        guard !overflow, !byteOverflow,
+              width > 0, height > 0,
+              rgba8.count == byteCount,
+              mask.count == pixelCount else {
+            throw CompositorError.invalidDimensions
+        }
+
+        try rgba8.withUnsafeMutableBytes { dstRaw in
+            try mask.withUnsafeBytes { maskRaw in
+                guard let dst = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                      let m = maskRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                    throw CompositorError.invalidDimensions
+                }
+                if decontaminate {
+                    try decontaminateForeground(rgba8: dst, mask: m, width: width, height: height)
+                }
+                if let bg = background {
+                    let bgR = Int(bg.r)
+                    let bgG = Int(bg.g)
+                    let bgB = Int(bg.b)
+                    for i in 0..<pixelCount {
+                        let a = Int(m[i])
+                        let inv = 255 - a
+                        let base = i << 2
+                        dst[base] = UInt8((Int(dst[base]) * a + bgR * inv + 127) / 255)
+                        dst[base &+ 1] = UInt8((Int(dst[base &+ 1]) * a + bgG * inv + 127) / 255)
+                        dst[base &+ 2] = UInt8((Int(dst[base &+ 2]) * a + bgB * inv + 127) / 255)
+                        dst[base &+ 3] = 255
+                    }
+                } else {
+                    for i in 0..<pixelCount {
+                        let a = m[i]
+                        let base = i << 2
+                        if a == 0 {
+                            dst[base] = 0
+                            dst[base &+ 1] = 0
+                            dst[base &+ 2] = 0
+                        }
+                        dst[base &+ 3] = a
+                    }
+                }
+            }
+        }
+    }
+
+    /// Writes a still cutout image as PNG (straight RGBA or opaque RGB), HEIC, or JPEG (opaque only).
+    public static func writeStillImage(
+        rgba8: Data,
+        width: Int,
+        height: Int,
+        hasAlpha: Bool,
+        to url: URL
+    ) throws {
+        let (pixelCount, overflow) = width.multipliedReportingOverflow(by: height)
+        let (byteCount, byteOverflow) = pixelCount.multipliedReportingOverflow(by: 4)
+        guard !overflow, !byteOverflow, width > 0, height > 0, rgba8.count == byteCount else {
+            throw CompositorError.invalidDimensions
+        }
+
+        let targetURL = url.standardizedFileURL
+        let ext = targetURL.pathExtension.lowercased()
+        let utType: UTType
+        var properties: CFDictionary?
+        switch ext {
+        case "jpg", "jpeg":
+            guard !hasAlpha else {
+                throw CompositorError.formatDoesNotSupportAlpha("JPEG")
+            }
+            utType = .jpeg
+            properties = [kCGImageDestinationLossyCompressionQuality: 0.95] as CFDictionary
+        case "heic":
+            utType = .heic
+            properties = [kCGImageDestinationLossyCompressionQuality: 0.92] as CFDictionary
+        default:
+            utType = .png
+        }
+
+        let alphaInfo: CGImageAlphaInfo = hasAlpha ? .last : .noneSkipLast
+        let bitmapInfo = CGBitmapInfo(rawValue: alphaInfo.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
+        guard let provider = CGDataProvider(data: rgba8 as CFData),
+              let image = CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: bitmapInfo,
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+              ) else {
+            throw CompositorError.couldNotCreateImage
+        }
+
+        let stagingURL = targetURL.deletingLastPathComponent()
+            .appendingPathComponent(".ben3-img-\(UUID().uuidString).\(ext.isEmpty ? "png" : ext)")
+        guard let destination = CGImageDestinationCreateWithURL(
+            stagingURL as CFURL,
+            utType.identifier as CFString,
+            1,
+            nil
+        ) else {
+            throw CompositorError.couldNotWriteImage
+        }
+        CGImageDestinationAddImage(destination, image, properties)
+        guard CGImageDestinationFinalize(destination) else {
+            try? FileManager.default.removeItem(at: stagingURL)
+            throw CompositorError.couldNotWriteImage
+        }
+        guard rename(stagingURL.path, targetURL.path) == 0 else {
+            try? FileManager.default.removeItem(at: stagingURL)
+            throw CompositorError.couldNotWriteImage
+        }
+    }
+}
