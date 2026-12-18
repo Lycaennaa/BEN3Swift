@@ -30,7 +30,7 @@ final class DPTWeightPreparer {
 
     private final class HalfConvDataSource: NSObject, MPSCNNConvolutionDataSource {
         let desc: MPSCNNConvolutionDescriptor
-        let weightsPtr: UnsafeMutablePointer<Float16>
+        let weightsPtr: UnsafeMutablePointer<BEN3Half.Storage>
         let biasPtr: UnsafeMutablePointer<Float>?
 
         init(
@@ -39,7 +39,7 @@ final class DPTWeightPreparer {
             kernelSize: Int,
             stride: Int,
             applyRelu: Bool,
-            weightsPtr: UnsafeMutablePointer<Float16>,
+            weightsPtr: UnsafeMutablePointer<BEN3Half.Storage>,
             biasPtr: UnsafeMutablePointer<Float>?
         ) {
             let d = MPSCNNConvolutionDescriptor(
@@ -352,13 +352,13 @@ final class DPTWeightPreparer {
         let perOut = cin * k * k
         switch entry.encoding {
         case .float16:
-            let byteStart = entry.dataOffset + range.lowerBound * perOut * MemoryLayout<Float16>.size
-            let byteCount = cout * perOut * MemoryLayout<Float16>.size
+            let byteStart = entry.dataOffset + range.lowerBound * perOut * BEN3Half.byteCount
+            let byteCount = cout * perOut * BEN3Half.byteCount
             let raw = pack.rawSlice(offset: byteStart, length: byteCount)
             guard let base = raw.baseAddress else {
                 throw DPTDecoder.DecoderError.invalidTensorShape(weightName)
             }
-            let ohwiHalf = UnsafeMutableRawPointer(mutating: base).assumingMemoryBound(to: Float16.self)
+            let ohwiHalf = UnsafeMutableRawPointer(mutating: base).assumingMemoryBound(to: BEN3Half.Storage.self)
             return buildMPSHalfConv(
                 ohwiHalf: ohwiHalf,
                 bias: biasFloats,
@@ -381,7 +381,7 @@ final class DPTWeightPreparer {
             guard let qBase = qRaw.baseAddress, let sBase = sRaw.baseAddress else {
                 throw DPTDecoder.DecoderError.invalidTensorShape(weightName)
             }
-            return try MetalRuntime.withTransientPageBuffer(count: cout * perOut) { (ohwiHalf: UnsafeMutablePointer<Float16>) in
+            return try MetalRuntime.withTransientPageBuffer(count: cout * perOut) { (ohwiHalf: UnsafeMutablePointer<BEN3Half.Storage>) in
                 BEN3PackFile.dequantizePerChannelInt8ToFloat16(
                     srcInt8: qBase.assumingMemoryBound(to: Int8.self),
                     scales: sBase.assumingMemoryBound(to: Float.self),
@@ -436,7 +436,7 @@ final class DPTWeightPreparer {
         }
 
         // FP16 and mixed modes use Apple MPSCNNConvolution (OHWI Float16 weights + Float32 bias).
-        return try MetalRuntime.withTransientPageBuffer(count: totalCount) { (ohwiHalf: UnsafeMutablePointer<Float16>) in
+        return try MetalRuntime.withTransientPageBuffer(count: totalCount) { (ohwiHalf: UnsafeMutablePointer<BEN3Half.Storage>) in
             if k == 1 {
                 try MetalRuntime.convertFloat32ToFloat16(source: oihwFloat32, destination: ohwiHalf, count: totalCount)
             } else {
@@ -462,7 +462,7 @@ final class DPTWeightPreparer {
     }
 
     private func buildMPSHalfConv(
-        ohwiHalf: UnsafeMutablePointer<Float16>,
+        ohwiHalf: UnsafeMutablePointer<BEN3Half.Storage>,
         bias: [Float]?,
         cout: Int,
         cin: Int,
@@ -500,7 +500,7 @@ final class DPTWeightPreparer {
 
     static func transposeOIHWToOHWIFloat16(
         source: UnsafePointer<Float>,
-        destination: UnsafeMutablePointer<Float16>,
+        destination: UnsafeMutablePointer<BEN3Half.Storage>,
         cout: Int,
         cin: Int,
         kernelArea k2: Int
@@ -512,7 +512,7 @@ final class DPTWeightPreparer {
             for p in 0..<k2 {
                 let dstRow = dstOut.advanced(by: p * cin)
                 for ci in 0..<cin {
-                    dstRow[ci] = Float16(srcOut[ci * k2 + p])
+                    dstRow[ci] = Float16(srcOut[ci * k2 + p]).bitPattern
                 }
             }
         }

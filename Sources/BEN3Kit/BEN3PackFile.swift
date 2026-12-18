@@ -380,7 +380,7 @@ final class BEN3PackFile {
             let byteWidth: Int
             switch encoding {
             case .float32: byteWidth = MemoryLayout<Float>.size
-            case .float16: byteWidth = MemoryLayout<Float16>.size
+            case .float16: byteWidth = BEN3Half.byteCount
             case .int8PerChannel: byteWidth = 1
             }
             let (expectedDataBytes, dataByteOverflow) = elemCount.multipliedReportingOverflow(by: byteWidth)

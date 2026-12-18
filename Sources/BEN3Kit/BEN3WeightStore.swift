@@ -100,7 +100,7 @@ final class BEN3WeightStore {
         byteOffset: Int = 0,
         targetType: MPSDataType
     ) throws {
-        let elemBytes = (targetType == .float16) ? MemoryLayout<Float16>.size : MemoryLayout<Float>.size
+        let elemBytes = (targetType == .float16) ? BEN3Half.byteCount : MemoryLayout<Float>.size
 
         switch backing {
         case .pytorch(_, _, let loader, let byName):
@@ -165,7 +165,7 @@ final class BEN3WeightStore {
                     scales: scaleBase.assumingMemoryBound(to: Float.self),
                     outerCount: outer,
                     innerCount: inner,
-                    dstFloat16: dst.assumingMemoryBound(to: Float16.self)
+                    dstFloat16: dst.assumingMemoryBound(to: BEN3Half.Storage.self)
                 )
             case (.int8PerChannel, .float32):
                 let scaleRaw = pack.rawSlice(offset: entry.scaleOffset, length: entry.scaleByteLength)

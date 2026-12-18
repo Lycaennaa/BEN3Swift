@@ -152,9 +152,9 @@ enum BEN3PackExporter {
             guard raw.count == count * MemoryLayout<Float>.size, let base = raw.baseAddress else {
                 throw BEN3PackFile.PackError.packFailed("Invalid byte count for \(desc.name)")
             }
-            try MetalRuntime.withTransientPageBuffer(count: count) { (halfPtr: UnsafeMutablePointer<Float16>) in
+            try MetalRuntime.withTransientPageBuffer(count: count) { (halfPtr: UnsafeMutablePointer<BEN3Half.Storage>) in
                 try MetalRuntime.convertFloat32ToFloat16(source: base, destination: halfPtr, count: count)
-                let slice = UnsafeRawBufferPointer(start: halfPtr, count: count * MemoryLayout<Float16>.size)
+                let slice = UnsafeRawBufferPointer(start: halfPtr, count: count * BEN3Half.byteCount)
                 try writer.writeTensor(
                     name: desc.name,
                     encoding: .float16,
@@ -226,7 +226,7 @@ enum BEN3PackExporter {
 
         switch encoding {
         case .float16:
-            try MetalRuntime.withTransientPageBuffer(count: count) { (ohwiHalf: UnsafeMutablePointer<Float16>) in
+            try MetalRuntime.withTransientPageBuffer(count: count) { (ohwiHalf: UnsafeMutablePointer<BEN3Half.Storage>) in
                 if k == 1 {
                     try MetalRuntime.convertFloat32ToFloat16(source: oihwFloat32, destination: ohwiHalf, count: count)
                 } else {
@@ -238,7 +238,7 @@ enum BEN3PackExporter {
                         kernelArea: k * k
                     )
                 }
-                let slice = UnsafeRawBufferPointer(start: ohwiHalf, count: count * MemoryLayout<Float16>.size)
+                let slice = UnsafeRawBufferPointer(start: ohwiHalf, count: count * BEN3Half.byteCount)
                 try writer.writeTensor(
                     name: name,
                     encoding: .float16,

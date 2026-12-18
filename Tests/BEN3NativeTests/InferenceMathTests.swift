@@ -272,7 +272,7 @@ final class InferenceMathTests: XCTestCase {
                 }
             }
         }
-        var dst = [Float16](repeating: 0, count: src.count)
+        var dst = [BEN3Half.Storage](repeating: 0, count: src.count)
         src.withUnsafeBufferPointer { s in
             dst.withUnsafeMutableBufferPointer { d in
                 DPTWeightPreparer.transposeOIHWToOHWIFloat16(
@@ -284,7 +284,7 @@ final class InferenceMathTests: XCTestCase {
         for o in 0..<cout {
             for p in 0..<k2 {
                 for i in 0..<cin {
-                    let expected = Float16(Float(o * 100 + i * 10 + p) * 0.25)
+                    let expected = Float16(Float(o * 100 + i * 10 + p) * 0.25).bitPattern
                     XCTAssertEqual(dst[(o * k2 + p) * cin + i], expected)
                 }
             }

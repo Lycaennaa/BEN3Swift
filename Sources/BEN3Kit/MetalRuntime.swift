@@ -29,11 +29,11 @@ final class MetalRuntime {
         }
 
         var elementByteSize: Int {
-            isFP16Activation ? MemoryLayout<Float16>.size : MemoryLayout<Float>.size
+            isFP16Activation ? BEN3Half.byteCount : MemoryLayout<Float>.size
         }
 
         var weightByteSize: Int {
-            isFP16Weight ? MemoryLayout<Float16>.size : MemoryLayout<Float>.size
+            isFP16Weight ? BEN3Half.byteCount : MemoryLayout<Float>.size
         }
 
         var texturePixelFormat: MTLPixelFormat {
@@ -251,7 +251,7 @@ final class MetalRuntime {
         targetType: MPSDataType
     ) throws {
         let elementCount = try Self.validatedElementCount(shape: descriptor.shape)
-        let elemBytes = (targetType == .float16) ? MemoryLayout<Float16>.size : MemoryLayout<Float>.size
+        let elemBytes = (targetType == .float16) ? BEN3Half.byteCount : MemoryLayout<Float>.size
         guard byteOffset >= 0, byteOffset + elementCount * elemBytes <= buffer.length else {
             throw RuntimeError.invalidTensorData
         }
@@ -301,7 +301,7 @@ final class MetalRuntime {
                 data: destination,
                 height: vImagePixelCount(fullRows),
                 width: vImagePixelCount(chunkWidth),
-                rowBytes: chunkWidth * MemoryLayout<Float16>.size
+                rowBytes: chunkWidth * BEN3Half.byteCount
             )
             let err = vImageConvert_PlanarFtoPlanar16F(&srcBuf, &dstBuf, vImage_Flags(kvImageNoFlags))
             guard err == kvImageNoError else { throw RuntimeError.invalidTensorData }
@@ -316,10 +316,10 @@ final class MetalRuntime {
                 rowBytes: remainder * MemoryLayout<Float>.size
             )
             var dstBuf = vImage_Buffer(
-                data: destination.advanced(by: offsetElems * MemoryLayout<Float16>.size),
+                data: destination.advanced(by: offsetElems * BEN3Half.byteCount),
                 height: 1,
                 width: vImagePixelCount(remainder),
-                rowBytes: remainder * MemoryLayout<Float16>.size
+                rowBytes: remainder * BEN3Half.byteCount
             )
             let err = vImageConvert_PlanarFtoPlanar16F(&srcBuf, &dstBuf, vImage_Flags(kvImageNoFlags))
             guard err == kvImageNoError else { throw RuntimeError.invalidTensorData }

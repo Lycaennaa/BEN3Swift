@@ -194,7 +194,7 @@ extension BEN3PackFile {
         scales: UnsafePointer<Float>,
         outerCount: Int,
         innerCount: Int,
-        dstFloat16: UnsafeMutablePointer<Float16>
+        dstFloat16: UnsafeMutablePointer<BEN3Half.Storage>
     ) {
         let gSize = int8GroupSize
         let groupsPerRow = int8GroupsPerRow(innerCount: innerCount)
@@ -209,14 +209,14 @@ extension BEN3PackFile {
                 let vecEnd = start + ((end - start) & ~3)
                 var i = start
                 while i < vecEnd {
-                    dRow[i] = Float16(Float(sRow[i]) * scale)
-                    dRow[i &+ 1] = Float16(Float(sRow[i &+ 1]) * scale)
-                    dRow[i &+ 2] = Float16(Float(sRow[i &+ 2]) * scale)
-                    dRow[i &+ 3] = Float16(Float(sRow[i &+ 3]) * scale)
+                    dRow[i] = Float16(Float(sRow[i]) * scale).bitPattern
+                    dRow[i &+ 1] = Float16(Float(sRow[i &+ 1]) * scale).bitPattern
+                    dRow[i &+ 2] = Float16(Float(sRow[i &+ 2]) * scale).bitPattern
+                    dRow[i &+ 3] = Float16(Float(sRow[i &+ 3]) * scale).bitPattern
                     i &+= 4
                 }
                 while i < end {
-                    dRow[i] = Float16(Float(sRow[i]) * scale)
+                    dRow[i] = Float16(Float(sRow[i]) * scale).bitPattern
                     i &+= 1
                 }
             }
@@ -272,7 +272,7 @@ extension BEN3PackFile {
                 data: UnsafeMutableRawPointer(mutating: source),
                 height: vImagePixelCount(fullRows),
                 width: vImagePixelCount(chunkWidth),
-                rowBytes: chunkWidth * MemoryLayout<Float16>.size
+                rowBytes: chunkWidth * BEN3Half.byteCount
             )
             var dstBuf = vImage_Buffer(
                 data: destination,
@@ -287,10 +287,10 @@ extension BEN3PackFile {
         if remainder > 0 {
             let offsetElems = fullRows * chunkWidth
             var srcBuf = vImage_Buffer(
-                data: UnsafeMutableRawPointer(mutating: source.advanced(by: offsetElems * MemoryLayout<Float16>.size)),
+                data: UnsafeMutableRawPointer(mutating: source.advanced(by: offsetElems * BEN3Half.byteCount)),
                 height: 1,
                 width: vImagePixelCount(remainder),
-                rowBytes: remainder * MemoryLayout<Float16>.size
+                rowBytes: remainder * BEN3Half.byteCount
             )
             var dstBuf = vImage_Buffer(
                 data: destination.advanced(by: offsetElems * MemoryLayout<Float>.size),

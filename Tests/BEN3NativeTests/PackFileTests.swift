@@ -116,7 +116,7 @@ final class PackFileTests: BEN3TestCase {
             }
         }
         var deqF32 = [Float](repeating: 0, count: outer * inner)
-        var deqF16 = [Float16](repeating: 0, count: outer * inner)
+        var deqF16 = [BEN3Half.Storage](repeating: 0, count: outer * inner)
         q.withUnsafeBufferPointer { qBuf in
             scales.withUnsafeBufferPointer { scBuf in
                 deqF32.withUnsafeMutableBufferPointer { d32 in
@@ -143,7 +143,7 @@ final class PackFileTests: BEN3TestCase {
             XCTAssertEqual(deqF32[o * inner + 0], 50.0, accuracy: 0.5)
             for i in 64..<inner {
                 XCTAssertEqual(deqF32[o * inner + i], src[o * inner + i], accuracy: 0.002)
-                XCTAssertEqual(Float(deqF16[o * inner + i]), src[o * inner + i], accuracy: 0.002)
+                XCTAssertEqual(deqF16[o * inner + i], Float16(deqF32[o * inner + i]).bitPattern)
             }
         }
 
