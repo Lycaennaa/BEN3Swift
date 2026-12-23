@@ -140,6 +140,22 @@ public enum ImageCompositor {
         width: Int,
         height: Int
     ) throws {
+        try decontaminateForeground(
+            rgba8: rgba8,
+            predictedMask: mask,
+            weightAt: { mask[$0] },
+            width: width,
+            height: height
+        )
+    }
+
+    private static func decontaminateForeground(
+        rgba8: UnsafeMutablePointer<UInt8>,
+        predictedMask: UnsafePointer<UInt8>,
+        weightAt: (Int) -> UInt8,
+        width: Int,
+        height: Int
+    ) throws {
         let (pixelCount, overflow) = width.multipliedReportingOverflow(by: height)
         guard !overflow, width > 0, height > 0 else {
             throw CompositorError.invalidDimensions
@@ -154,9 +170,9 @@ public enum ImageCompositor {
         try MetalRuntime.withTransientPageBuffer(count: byteCount) { (bufA: UnsafeMutablePointer<UInt8>) in
             try MetalRuntime.withTransientPageBuffer(count: byteCount) { (bufB: UnsafeMutablePointer<UInt8>) in
                 for i in 0..<pixelCount {
-                    let a = Int(mask[i])
-                    let w = (a * a + 127) / 255
                     let base = i << 2
+                    let a = Int(weightAt(i))
+                    let w = (a * a + 127) / 255
                     bufA[base] = UInt8((Int(rgba8[base]) * w + 127) / 255)
                     bufA[base &+ 1] = UInt8((Int(rgba8[base &+ 1]) * w + 127) / 255)
                     bufA[base &+ 2] = UInt8((Int(rgba8[base &+ 2]) * w + 127) / 255)
@@ -172,15 +188,16 @@ public enum ImageCompositor {
                 guard err2 == kvImageNoError else { throw CompositorError.blurFailed(err2) }
 
                 for i in 0..<pixelCount {
-                    let a = Int(mask[i])
-                    if a == 255 { continue }
                     let base = i << 2
-                    if a == 0 {
+                    let effectiveA = Int(weightAt(i))
+                    if effectiveA == 0 {
                         rgba8[base] = 0
                         rgba8[base &+ 1] = 0
                         rgba8[base &+ 2] = 0
                         continue
                     }
+                    let predA = Int(predictedMask[i])
+                    if predA == 255 { continue }
                     let bw = Int(bufA[base &+ 3])
                     guard bw > 0 else { continue }
                     let half = bw >> 1
@@ -188,7 +205,7 @@ public enum ImageCompositor {
                     let fG = min(255, (Int(bufA[base &+ 1]) * 255 + half) / bw)
                     let fB = min(255, (Int(bufA[base &+ 2]) * 255 + half) / bw)
 
-                    let alphaF = Float(a) / 255.0
+                    let alphaF = Float(predA) / 255.0
                     let conf = min(1.0, Float(bw) / 16.0)
                     let strength = (1.0 - alphaF) * conf
                     let keep = 1.0 - strength
@@ -201,7 +218,8 @@ public enum ImageCompositor {
     }
 
     /// Produces a straight RGBA8 cutout buffer (transparent when `background == nil`, or blended
-    /// onto a solid RGB background when `background` is provided).
+    /// onto a solid RGB background when `background` is provided), combining source alpha coverage
+    /// with the predicted mask.
     public static func compositeCutout(
         sourceRGBA8: Data,
         mask: Data,
@@ -246,32 +264,44 @@ public enum ImageCompositor {
                       let m = maskRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
                     throw CompositorError.invalidDimensions
                 }
+                // Combine source soft coverage with predicted opacity in place so transparent
+                // source pixels stay 0 and opaque inputs (srcA == 255) reduce identically to m[i].
+                for i in 0..<pixelCount {
+                    let base = i << 2
+                    let srcA = Int(dst[base &+ 3])
+                    let predA = Int(m[i])
+                    dst[base &+ 3] = UInt8((srcA * predA + 127) / 255)
+                }
                 if decontaminate {
-                    try decontaminateForeground(rgba8: dst, mask: m, width: width, height: height)
+                    try decontaminateForeground(
+                        rgba8: dst,
+                        predictedMask: m,
+                        weightAt: { dst[($0 << 2) &+ 3] },
+                        width: width,
+                        height: height
+                    )
                 }
                 if let bg = background {
                     let bgR = Int(bg.r)
                     let bgG = Int(bg.g)
                     let bgB = Int(bg.b)
                     for i in 0..<pixelCount {
-                        let a = Int(m[i])
-                        let inv = 255 - a
                         let base = i << 2
+                        let a = Int(dst[base &+ 3])
+                        let inv = 255 - a
                         dst[base] = UInt8((Int(dst[base]) * a + bgR * inv + 127) / 255)
                         dst[base &+ 1] = UInt8((Int(dst[base &+ 1]) * a + bgG * inv + 127) / 255)
                         dst[base &+ 2] = UInt8((Int(dst[base &+ 2]) * a + bgB * inv + 127) / 255)
                         dst[base &+ 3] = 255
                     }
-                } else {
+                } else if !decontaminate {
                     for i in 0..<pixelCount {
-                        let a = m[i]
                         let base = i << 2
-                        if a == 0 {
+                        if dst[base &+ 3] == 0 {
                             dst[base] = 0
                             dst[base &+ 1] = 0
                             dst[base &+ 2] = 0
                         }
-                        dst[base &+ 3] = a
                     }
                 }
             }
