@@ -196,24 +196,33 @@ public enum ImagePreprocessor {
         return (width, height, orientation)
     }
 
+
     fileprivate static func decodeFullResolutionRGBA8(
         source: CGImageSource,
         frameCount: Int,
         frameIndex: Int
     ) throws -> FullResolutionFrame {
-        let (origW, origH) = try orientedDimensions(source: source, frameCount: frameCount, frameIndex: frameIndex)
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCache: false,
-            kCGImageSourceShouldCacheImmediately: false,
-            kCGImageSourceThumbnailMaxPixelSize: max(origW, origH)
-        ]
-        guard let image = CGImageSourceCreateThumbnailAtIndex(
-            source,
-            frameIndex,
-            options as CFDictionary
-        ) else {
+        let meta = try orientedMetadata(source: source, frameCount: frameCount, frameIndex: frameIndex)
+        let image: CGImage?
+        if meta.orientation == 1 {
+            // Decode full frames directly when no EXIF rotation is needed so straight-alpha PNG/APNG/GIF
+            // pixels avoid thumbnail premultiplication quantization.
+            let options: [CFString: Any] = [
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: false
+            ]
+            image = CGImageSourceCreateImageAtIndex(source, frameIndex, options as CFDictionary)
+        } else {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: false,
+                kCGImageSourceThumbnailMaxPixelSize: max(meta.width, meta.height)
+            ]
+            image = CGImageSourceCreateThumbnailAtIndex(source, frameIndex, options as CFDictionary)
+        }
+        guard let image else {
             throw PreprocessingError.imageCouldNotBeOpened
         }
         if frameIndex > 0 {
@@ -227,24 +236,52 @@ public enum ImagePreprocessor {
             throw PreprocessingError.imageDimensionsTooLarge
         }
         var rgba = Data(count: byteCount)
-        let drawn = rgba.withUnsafeMutableBytes { dstRaw -> Bool in
-            guard let base = dstRaw.baseAddress else { return false }
-            guard let context = CGContext(
-                data: base,
-                width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bytesPerRow: rowBytes,
-                space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-            ) else {
-                return false
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let decoded = withExtendedLifetime(colorSpace) {
+            rgba.withUnsafeMutableBytes { dstRaw -> Bool in
+                guard let base = dstRaw.baseAddress else { return false }
+                var dstBuffer = vImage_Buffer(
+                    data: base,
+                    height: vImagePixelCount(height),
+                    width: vImagePixelCount(width),
+                    rowBytes: rowBytes
+                )
+                var format = vImage_CGImageFormat(
+                    bitsPerComponent: 8,
+                    bitsPerPixel: 32,
+                    colorSpace: Unmanaged.passUnretained(colorSpace),
+                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
+                    version: 0,
+                    decode: nil,
+                    renderingIntent: .defaultIntent
+                )
+                if vImageBuffer_InitWithCGImage(
+                    &dstBuffer,
+                    &format,
+                    nil,
+                    image,
+                    vImage_Flags(kvImageNoAllocate)
+                ) == kvImageNoError {
+                    return true
+                }
+                guard let context = CGContext(
+                    data: base,
+                    width: width,
+                    height: height,
+                    bitsPerComponent: 8,
+                    bytesPerRow: rowBytes,
+                    space: colorSpace,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+                ) else {
+                    return false
+                }
+                context.interpolationQuality = .none
+                context.setBlendMode(.copy)
+                context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+                return vImageUnpremultiplyData_RGBA8888(&dstBuffer, &dstBuffer, vImage_Flags(kvImageNoFlags)) == kvImageNoError
             }
-            context.interpolationQuality = .none
-            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-            return true
         }
-        guard drawn else {
+        guard decoded else {
             throw PreprocessingError.bitmapContextCouldNotBeCreated
         }
         return FullResolutionFrame(width: width, height: height, rgba8: rgba)
