@@ -105,7 +105,8 @@ public enum ImagePreprocessor {
 
         /// Returns the EXIF-oriented pixel dimensions of the specified frame without decoding pixels.
         public func originalDimensions(frameIndex: Int = 0) throws -> (width: Int, height: Int) {
-            try ImagePreprocessor.orientedDimensions(source: source, frameCount: frameDelays.count, frameIndex: frameIndex)
+            let meta = try ImagePreprocessor.orientedMetadata(source: source, frameCount: frameDelays.count, frameIndex: frameIndex)
+            return (meta.width, meta.height)
         }
 
         /// Decodes the full native oriented RGBA8 pixels of a frame (no inference size cap) for compositing.
@@ -170,11 +171,11 @@ public enum ImagePreprocessor {
         return try session.prepareRGBA8(frameIndex: frameIndex, size: size)
     }
 
-    fileprivate static func orientedDimensions(
+    fileprivate static func orientedMetadata(
         source: CGImageSource,
         frameCount: Int,
         frameIndex: Int
-    ) throws -> (width: Int, height: Int) {
+    ) throws -> (width: Int, height: Int, orientation: Int) {
         guard frameIndex >= 0, frameIndex < frameCount else {
             throw PreprocessingError.frameIndexOutOfRange(frameIndex)
         }
@@ -190,9 +191,9 @@ public enum ImagePreprocessor {
         }
         let orientation = properties?[kCGImagePropertyOrientation] as? Int ?? 1
         if orientation >= 5 && orientation <= 8 {
-            return (height, width)
+            return (height, width, orientation)
         }
-        return (width, height)
+        return (width, height, orientation)
     }
 
     fileprivate static func decodeFullResolutionRGBA8(
@@ -255,20 +256,9 @@ public enum ImagePreprocessor {
         frameIndex: Int,
         size: Int
     ) throws -> PreparedRGBA8Image {
-        guard frameIndex >= 0, frameIndex < frameCount else {
-            throw PreprocessingError.frameIndexOutOfRange(frameIndex)
-        }
-
-        let properties = CGImageSourceCopyPropertiesAtIndex(source, frameIndex, nil) as? [CFString: Any]
-        guard let width = properties?[kCGImagePropertyPixelWidth] as? Int,
-              let height = properties?[kCGImagePropertyPixelHeight] as? Int,
-              width > 0, height > 0 else {
-            throw PreprocessingError.imageDimensionsUnavailable
-        }
-        let (pixelCount, overflow) = width.multipliedReportingOverflow(by: height)
-        guard !overflow, pixelCount <= 100_000_000 else {
-            throw PreprocessingError.imageDimensionsTooLarge
-        }
+        let meta = try orientedMetadata(source: source, frameCount: frameCount, frameIndex: frameIndex)
+        let width = meta.width
+        let height = meta.height
         guard size > 0, size <= 4096 else {
             throw PreprocessingError.imageDimensionsTooLarge
         }
