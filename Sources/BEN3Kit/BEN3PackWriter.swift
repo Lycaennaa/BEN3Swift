@@ -2,6 +2,7 @@ import Accelerate
 import CryptoKit
 import Foundation
 
+
 /// Single-pass streaming binary writer for `BEN3PACK` v1 files.
 /// Writes 64-byte aligned tensor payloads, hashes `[112..<EOF]` incrementally, and backfills the fixed header.
 struct BEN3PackWriter {
@@ -209,14 +210,14 @@ extension BEN3PackFile {
                 let vecEnd = start + ((end - start) & ~3)
                 var i = start
                 while i < vecEnd {
-                    dRow[i] = Float16(Float(sRow[i]) * scale).bitPattern
-                    dRow[i &+ 1] = Float16(Float(sRow[i &+ 1]) * scale).bitPattern
-                    dRow[i &+ 2] = Float16(Float(sRow[i &+ 2]) * scale).bitPattern
-                    dRow[i &+ 3] = Float16(Float(sRow[i &+ 3]) * scale).bitPattern
+                    dRow[i] = BEN3Half.encodedBits(of: Float(sRow[i]) * scale)
+                    dRow[i &+ 1] = BEN3Half.encodedBits(of: Float(sRow[i &+ 1]) * scale)
+                    dRow[i &+ 2] = BEN3Half.encodedBits(of: Float(sRow[i &+ 2]) * scale)
+                    dRow[i &+ 3] = BEN3Half.encodedBits(of: Float(sRow[i &+ 3]) * scale)
                     i &+= 4
                 }
                 while i < end {
-                    dRow[i] = Float16(Float(sRow[i]) * scale).bitPattern
+                    dRow[i] = BEN3Half.encodedBits(of: Float(sRow[i]) * scale)
                     i &+= 1
                 }
             }

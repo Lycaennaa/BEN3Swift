@@ -143,7 +143,7 @@ final class PackFileTests: BEN3TestCase {
             XCTAssertEqual(deqF32[o * inner + 0], 50.0, accuracy: 0.5)
             for i in 64..<inner {
                 XCTAssertEqual(deqF32[o * inner + i], src[o * inner + i], accuracy: 0.002)
-                XCTAssertEqual(deqF16[o * inner + i], Float16(deqF32[o * inner + i]).bitPattern)
+                XCTAssertEqual(deqF16[o * inner + i], BEN3Half.encodedBits(of: deqF32[o * inner + i]))
             }
         }
 
@@ -237,6 +237,49 @@ final class PackFileTests: BEN3TestCase {
         _ = try BEN3ModelStore.repackModel(from: srcPTH, to: deleteOut, format: .fp16, deleteSource: true, force: false)
         XCTAssertFalse(FileManager.default.fileExists(atPath: srcPTH.path))
         XCTAssertTrue(BEN3PackFile.isPackFile(url: deleteOut))
+    }
+    func testParallelInt8ToFloat16DequantizationWritesEveryRow() {
+        let outerCount = 8
+        let innerCount = 8_192
+        let groupsPerRow = innerCount / 64
+        var quantized = [Int8](repeating: 0, count: outerCount * innerCount)
+        for row in 0..<outerCount {
+            quantized.replaceSubrange(
+                (row * innerCount)..<((row + 1) * innerCount),
+                with: repeatElement(Int8(row + 1), count: innerCount)
+            )
+        }
+        let scales = [Float](repeating: 0.125, count: outerCount * groupsPerRow)
+        var dequantized = [BEN3Half.Storage](repeating: 0, count: outerCount * innerCount)
+
+        quantized.withUnsafeBufferPointer { source in
+            scales.withUnsafeBufferPointer { scale in
+                dequantized.withUnsafeMutableBufferPointer { destination in
+                    guard let sourceBase = source.baseAddress,
+                          let scaleBase = scale.baseAddress,
+                          let destinationBase = destination.baseAddress else {
+                        XCTFail("Nonempty buffers should provide base addresses")
+                        return
+                    }
+                    BEN3PackFile.dequantizePerChannelInt8ToFloat16(
+                        srcInt8: sourceBase,
+                        scales: scaleBase,
+                        outerCount: outerCount,
+                        innerCount: innerCount,
+                        dstFloat16: destinationBase
+                    )
+                }
+            }
+        }
+
+        let expectedRows: [UInt16] = [0x3000, 0x3400, 0x3600, 0x3800, 0x3900, 0x3a00, 0x3b00, 0x3c00]
+        for row in 0..<outerCount {
+            let start = row * innerCount
+            XCTAssertTrue(
+                dequantized[start..<(start + innerCount)].allSatisfy { $0 == expectedRows[row] },
+                "row \(row) should contain its own dequantized values"
+            )
+        }
     }
 
     func testBEN3PackFileRejectsTensorByteAndScaleOverflowWithoutTrapping() throws {

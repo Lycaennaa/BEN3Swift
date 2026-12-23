@@ -512,7 +512,7 @@ final class DPTWeightPreparer {
             for p in 0..<k2 {
                 let dstRow = dstOut.advanced(by: p * cin)
                 for ci in 0..<cin {
-                    dstRow[ci] = Float16(srcOut[ci * k2 + p]).bitPattern
+                    dstRow[ci] = BEN3Half.encodedBits(of: srcOut[ci * k2 + p])
                 }
             }
         }

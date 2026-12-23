@@ -284,10 +284,34 @@ final class InferenceMathTests: XCTestCase {
         for o in 0..<cout {
             for p in 0..<k2 {
                 for i in 0..<cin {
-                    let expected = Float16(Float(o * 100 + i * 10 + p) * 0.25).bitPattern
+                    let expected = BEN3Half.encodedBits(of: Float(o * 100 + i * 10 + p) * 0.25)
                     XCTAssertEqual(dst[(o * k2 + p) * cin + i], expected)
                 }
             }
+        }
+    }
+    func testSoftwareFloat16EncodingUsesIEEE754RoundToNearestEven() {
+        let cases: [(Float, UInt16)] = [
+            (0, 0x0000),
+            (-0.0, 0x8000),
+            (1, 0x3c00),
+            (-2, 0xc000),
+            (0.00006103515625, 0x0400),
+            (0.00006097555160522461, 0x03ff),
+            (0.000000059604644775390625, 0x0001),
+            (0.0000000298023223876953125, 0x0000),
+            (1.00048828125, 0x3c00),
+            (1.00146484375, 0x3c02),
+            (65_504, 0x7bff),
+            (65_520, 0x7c00),
+            (Float.infinity, 0x7c00),
+            (-Float.infinity, 0xfc00),
+            (Float(bitPattern: 0x7fc0_0000), 0x7e00),
+            (Float(bitPattern: 0x7f80_2000), 0x7e00),
+            (Float(bitPattern: 0xff80_2000), 0xfe00)
+        ]
+        for (value, expected) in cases {
+            XCTAssertEqual(BEN3Half.softwareEncodedBits(of: value), expected)
         }
     }
 
