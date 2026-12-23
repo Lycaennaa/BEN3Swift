@@ -446,6 +446,34 @@ final class ImageAndAnimationOutputTests: BEN3TestCase {
         XCTAssertEqual(apngDims.width, 16)
         XCTAssertEqual(apngDims.height, 16)
 
+        // Single-frame .apng is a real RGBA APNG (one animated frame, not a static PNG):
+        // left half (mask 255) keeps the source color opaque, right half (mask 0) is fully transparent.
+        let apngSrc = try XCTUnwrap(CGImageSourceCreateWithURL(apngCutoutURL as CFURL, nil))
+        XCTAssertEqual(CGImageSourceGetCount(apngSrc), 1)
+        let apngImg = try XCTUnwrap(CGImageSourceCreateImageAtIndex(apngSrc, 0, nil))
+        XCTAssertNotEqual(apngImg.alphaInfo, .none)
+        XCTAssertNotEqual(apngImg.alphaInfo, .noneSkipLast)
+        XCTAssertEqual(apngImg.width, 16)
+        XCTAssertEqual(apngImg.height, 16)
+        var buf = [UInt8](repeating: 0, count: 16 * 16 * 4)
+        let ctx = try XCTUnwrap(CGContext(
+            data: &buf, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 16 * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ))
+        ctx.draw(apngImg, in: CGRect(x: 0, y: 0, width: 16, height: 16))
+        // Row 4 is inside the top half (rows 0-7); row 8 would be the bottom half.
+        let leftOff = (4 * 16 + 4) * 4
+        XCTAssertEqual(buf[leftOff], 240)
+        XCTAssertEqual(buf[leftOff + 1], 20)
+        XCTAssertEqual(buf[leftOff + 2], 10)
+        XCTAssertEqual(buf[leftOff + 3], 255)
+        let rightOff = (4 * 16 + 12) * 4
+        XCTAssertEqual(buf[rightOff], 0)
+        XCTAssertEqual(buf[rightOff + 1], 0)
+        XCTAssertEqual(buf[rightOff + 2], 0)
+        XCTAssertEqual(buf[rightOff + 3], 0)
+
         // Container validation rejects transparent JPEG, multi-frame JPEG, and unknown extensions upfront.
         XCTAssertThrowsError(try FrameOutputWriter(
             outputURL: tempDir.appendingPathComponent("alpha.jpg"),
@@ -462,5 +490,269 @@ final class ImageAndAnimationOutputTests: BEN3TestCase {
             frameCount: 1,
             mode: .mask(originalSize: false)
         ))
+    }
+
+    func testDecodeFullResolutionRGBA8PreservesStraightAlphaAndEXIFOrientation() throws {
+        let w = 4, h = 2
+        var px = [UInt8](repeating: 0, count: w * h * 4)
+        for y in 0..<h {
+            let row = y * w * 4
+            // x=0: opaque red, x=1: 50% translucent red, x=2: low-alpha red, x=3: transparent with hidden RGB
+            px[row + 0] = 240; px[row + 1] = 20; px[row + 2] = 10; px[row + 3] = 255
+            px[row + 4] = 240; px[row + 5] = 20; px[row + 6] = 10; px[row + 7] = 128
+            px[row + 8] = 240; px[row + 9] = 20; px[row + 10] = 10; px[row + 11] = 32
+            px[row + 12] = 200; px[row + 13] = 100; px[row + 14] = 50; px[row + 15] = 0
+        }
+        let provider = try XCTUnwrap(CGDataProvider(data: Data(px) as CFData))
+        let cgImg = try XCTUnwrap(CGImage(
+            width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+        ))
+
+        let straightURL = tempDir.appendingPathComponent("straight-alpha.png")
+        let straightDst = try XCTUnwrap(CGImageDestinationCreateWithURL(straightURL as CFURL, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(straightDst, cgImg, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(straightDst))
+
+        let straightSession = try ImagePreprocessor.ImageSourceSession(path: straightURL.path)
+        let decoded = try straightSession.decodeFullResolutionRGBA8(frameIndex: 0)
+        XCTAssertEqual(decoded.width, w)
+        XCTAssertEqual(decoded.height, h)
+        XCTAssertEqual(Array(decoded.rgba8[0..<4]), [240, 20, 10, 255])
+        XCTAssertEqual(Array(decoded.rgba8[4..<8]), [240, 20, 10, 128])
+        XCTAssertEqual(Array(decoded.rgba8[8..<12]), [240, 20, 10, 32])
+        XCTAssertEqual(decoded.rgba8[15], 0)
+
+        // EXIF orientation 6 (90 deg CW): 4x2 becomes 2x4, keeping translucent RGB unpremultiplied.
+        let rotatedURL = tempDir.appendingPathComponent("exif6-alpha.png")
+        let rotatedDst = try XCTUnwrap(CGImageDestinationCreateWithURL(rotatedURL as CFURL, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(rotatedDst, cgImg, [kCGImagePropertyOrientation: 6] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(rotatedDst))
+
+        let rotatedSession = try ImagePreprocessor.ImageSourceSession(path: rotatedURL.path)
+        let rotated = try rotatedSession.decodeFullResolutionRGBA8(frameIndex: 0)
+        XCTAssertEqual(rotated.width, 2)
+        XCTAssertEqual(rotated.height, 4)
+        let row0 = 0
+        let row1 = 2 * 4
+        let row3 = 3 * 2 * 4
+        XCTAssertEqual(Array(rotated.rgba8[row0..<(row0 + 4)]), [240, 20, 10, 255])
+        XCTAssertEqual(rotated.rgba8[row1 + 3], 128)
+        XCTAssertGreaterThanOrEqual(rotated.rgba8[row1], 235)
+        XCTAssertEqual(rotated.rgba8[row3 + 3], 0)
+    }
+
+    func testCompositeCutoutCombinesSourceAlphaWithoutResurrectionOrDoubleDarkening() throws {
+        let w = 24, h = 16
+        var srcRGBA = [UInt8](repeating: 0, count: w * h * 4)
+        var mask = [UInt8](repeating: 0, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                let i = y * w + x
+                let o = i * 4
+                switch x {
+                case 0..<8:
+                    // Opaque foreground interior
+                    srcRGBA[o] = 240; srcRGBA[o + 1] = 20; srcRGBA[o + 2] = 10; srcRGBA[o + 3] = 255
+                    mask[i] = 255
+                case 8:
+                    // Opaque pixel on BEN3's predicted soft edge with dark spill
+                    srcRGBA[o] = 120; srcRGBA[o + 1] = 10; srcRGBA[o + 2] = 5; srcRGBA[o + 3] = 255
+                    mask[i] = 128
+                case 9..<12:
+                    // Original translucent sticker edge kept fully by BEN3 (a_pred == 255)
+                    srcRGBA[o] = 240; srcRGBA[o + 1] = 20; srcRGBA[o + 2] = 10; srcRGBA[o + 3] = 128
+                    mask[i] = 255
+                case 12..<14:
+                    // Original translucent blue detail kept fully by BEN3 (must not bleed red)
+                    srcRGBA[o] = 10; srcRGBA[o + 1] = 40; srcRGBA[o + 2] = 240; srcRGBA[o + 3] = 128
+                    mask[i] = 255
+                case 14..<16:
+                    // Original translucent coverage also softened by BEN3: (128 * 128 + 127) / 255 == 64
+                    srcRGBA[o] = 240; srcRGBA[o + 1] = 20; srcRGBA[o + 2] = 10; srcRGBA[o + 3] = 128
+                    mask[i] = 128
+                case 16..<20:
+                    // Fully transparent source pixels with hidden RGB where BEN3 falsely predicts foreground
+                    srcRGBA[o] = 180; srcRGBA[o + 1] = 90; srcRGBA[o + 2] = 45; srcRGBA[o + 3] = 0
+                    mask[i] = 255
+                default:
+                    // Opaque background removed by BEN3
+                    srcRGBA[o] = 15; srcRGBA[o + 1] = 25; srcRGBA[o + 2] = 35; srcRGBA[o + 3] = 255
+                    mask[i] = 0
+                }
+            }
+        }
+
+        let decontam = try ImageCompositor.compositeCutout(
+            sourceRGBA8: Data(srcRGBA), mask: Data(mask), width: w, height: h,
+            background: nil, decontaminate: true
+        )
+        let raw = try ImageCompositor.compositeCutout(
+            sourceRGBA8: Data(srcRGBA), mask: Data(mask), width: w, height: h,
+            background: nil, decontaminate: false
+        )
+        let px: (Data, Int) -> [UInt8] = { data, x in
+            let o = (8 * w + x) * 4
+            return Array(data[o..<(o + 4)])
+        }
+
+        // Opaque interior stays exact
+        XCTAssertEqual(px(decontam, 4), [240, 20, 10, 255])
+        // Opaque BEN3 edge still decontaminates brightly without being darkened by transparent neighbors
+        XCTAssertGreaterThan(px(decontam, 8)[0], 160)
+        XCTAssertEqual(px(decontam, 8)[3], 128)
+        // Translucent source edge kept by BEN3 preserves exact straight RGB and soft alpha
+        XCTAssertEqual(px(decontam, 10), [240, 20, 10, 128])
+        XCTAssertEqual(px(raw, 10), [240, 20, 10, 128])
+        // Translucent colored detail kept by BEN3 does not get overwritten by adjacent red interior
+        XCTAssertEqual(px(decontam, 12), [10, 40, 240, 128])
+        // Combined translucent source + translucent prediction multiplies coverage to 64 without darkening RGB
+        XCTAssertEqual(px(raw, 15), [240, 20, 10, 64])
+        XCTAssertEqual(px(decontam, 15)[3], 64)
+        XCTAssertGreaterThanOrEqual(px(decontam, 15)[0], 180)
+        // Transparent source pixels cannot be resurrected even when predicted mask is 255
+        XCTAssertEqual(px(decontam, 18), [0, 0, 0, 0])
+        XCTAssertEqual(px(raw, 18), [0, 0, 0, 0])
+        // Opaque removed background stays transparent
+        XCTAssertEqual(px(decontam, 22), [0, 0, 0, 0])
+
+        // Solid white background composite: transparent source becomes pure white; translucent edge blends straight RGB
+        let overWhite = try ImageCompositor.compositeCutout(
+            sourceRGBA8: Data(srcRGBA), mask: Data(mask), width: w, height: h,
+            background: .white, decontaminate: true
+        )
+        XCTAssertEqual(px(overWhite, 18), [255, 255, 255, 255])
+        XCTAssertEqual(px(overWhite, 10), [247, 137, 132, 255])
+    }
+
+    func testAnimatedTransparentAPNGAndGIFCutoutExportPreserveCoverageAndRawMaskContract() throws {
+        let w = 32, h = 16
+        let delays = [0.08, 0.16]
+        let makeAPNGFrame: (Bool) -> Data = { shifted in
+            var bytes = [UInt8](repeating: 0, count: w * h * 4)
+            for y in 0..<h {
+                for x in 0..<w {
+                    let o = (y * w + x) * 4
+                    let sx = shifted ? (w - 1 - x) : x
+                    if sx < 8 {
+                        bytes[o] = 240; bytes[o + 1] = 20; bytes[o + 2] = 10; bytes[o + 3] = 255
+                    } else if sx < 24 {
+                        bytes[o] = 240; bytes[o + 1] = 20; bytes[o + 2] = 10; bytes[o + 3] = 128
+                    } else {
+                        // Transparent source pixels with non-zero RGB
+                        bytes[o] = 200; bytes[o + 1] = 100; bytes[o + 2] = 50; bytes[o + 3] = 0
+                    }
+                }
+            }
+            return Data(bytes)
+        }
+
+        let inAPNG = tempDir.appendingPathComponent("input-sticker.apng")
+        let inWriter = try StreamingAPNGWriter(url: inAPNG, layout: .rgba8)
+        try inWriter.addFrame(pixels: makeAPNGFrame(false), width: w, height: h, duration: delays[0])
+        try inWriter.addFrame(pixels: makeAPNGFrame(true), width: w, height: h, duration: delays[1])
+        try inWriter.finish()
+
+        // Predicted mask: 255 on the left half (0..<16) and 128 on the right half (16..<32).
+        var mask1024 = Data(repeating: 255, count: BEN3ModelSpec.inputSize * BEN3ModelSpec.inputSize)
+        mask1024.withUnsafeMutableBytes { raw in
+            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for y in 0..<BEN3ModelSpec.inputSize {
+                for x in (BEN3ModelSpec.inputSize / 2)..<BEN3ModelSpec.inputSize {
+                    ptr[y * BEN3ModelSpec.inputSize + x] = 128
+                }
+            }
+        }
+
+        let session = try ImagePreprocessor.ImageSourceSession(path: inAPNG.path)
+        let outAPNG = tempDir.appendingPathComponent("output-sticker.apng")
+        let writer = try FrameOutputWriter(outputURL: outAPNG, frameCount: 2, mode: .cutout(background: nil, decontaminate: true))
+        for f in 0..<2 {
+            let dims = try writer.appendFrame(mask1024: mask1024, session: session, frameIndex: f, duration: session.frameDelays[f])
+            XCTAssertEqual(dims.width, w)
+            XCTAssertEqual(dims.height, h)
+        }
+        try writer.finish()
+
+        let outDelays = try ImagePreprocessor.frameDelays(path: outAPNG.path)
+        XCTAssertEqual(outDelays.count, 2)
+        XCTAssertEqual(outDelays[0], delays[0], accuracy: 0.005)
+        XCTAssertEqual(outDelays[1], delays[1], accuracy: 0.005)
+
+        let outSrc = try XCTUnwrap(CGImageSourceCreateWithURL(outAPNG as CFURL, nil))
+        XCTAssertEqual(CGImageSourceGetCount(outSrc), 2)
+        let f0Img = try XCTUnwrap(CGImageSourceCreateImageAtIndex(outSrc, 0, nil))
+        let f0Raw = try XCTUnwrap(f0Img.dataProvider?.data as Data?)
+        let sample: (Data, Int, Int) -> [UInt8] = { data, x, y in
+            let o = (y * w + x) * 4
+            return Array(data[o..<(o + 4)])
+        }
+        // Frame 0: x=4 opaque*255, x=10 translucent*255, x=21 translucent*128, x=28 transparent*128
+        XCTAssertEqual(sample(f0Raw, 4, 8), [240, 20, 10, 255])
+        XCTAssertEqual(sample(f0Raw, 10, 8), [240, 20, 10, 128])
+        XCTAssertEqual(sample(f0Raw, 21, 8)[3], 64)
+        XCTAssertGreaterThanOrEqual(sample(f0Raw, 21, 8)[0], 220)
+        XCTAssertEqual(sample(f0Raw, 28, 8), [0, 0, 0, 0])
+
+        // Frame 1 (horizontally mirrored): x=4 transparent*255, x=10 translucent*255, x=21 translucent*128, x=28 opaque*128
+        let f1Img = try XCTUnwrap(CGImageSourceCreateImageAtIndex(outSrc, 1, nil))
+        let f1Raw = try XCTUnwrap(f1Img.dataProvider?.data as Data?)
+        XCTAssertEqual(sample(f1Raw, 4, 8), [0, 0, 0, 0])
+        XCTAssertEqual(sample(f1Raw, 10, 8), [240, 20, 10, 128])
+        XCTAssertEqual(sample(f1Raw, 21, 8)[3], 64)
+        XCTAssertEqual(sample(f1Raw, 28, 8)[3], 128)
+        XCTAssertGreaterThanOrEqual(sample(f1Raw, 28, 8)[0], 220)
+
+        // Raw mask output mode remains unaffected by source alpha (preserves raw predicted mask contract).
+        let outMaskURL = tempDir.appendingPathComponent("raw-mask.apng")
+        let maskWriter = try FrameOutputWriter(outputURL: outMaskURL, frameCount: 2, mode: .mask(originalSize: true))
+        for f in 0..<2 {
+            _ = try maskWriter.appendFrame(mask1024: mask1024, session: session, frameIndex: f, duration: session.frameDelays[f])
+        }
+        try maskWriter.finish()
+        let maskSrc = try XCTUnwrap(CGImageSourceCreateWithURL(outMaskURL as CFURL, nil))
+        let maskImg = try XCTUnwrap(CGImageSourceCreateImageAtIndex(maskSrc, 1, nil))
+        let maskRaw = try XCTUnwrap(maskImg.dataProvider?.data as Data?)
+        XCTAssertEqual(maskRaw[8 * w + 4], 255)
+        XCTAssertEqual(maskRaw[8 * w + 28], 128)
+
+        // Transparent animated GIF -> animated APNG cutout cannot resurrect transparent GIF pixels.
+        let inGIF = tempDir.appendingPathComponent("input-trans.gif")
+        let gifWriter = try StreamingColorGIFWriter(url: inGIF, expectedFrameCount: 2, hasAlpha: true)
+        for f in 0..<2 {
+            var frame = [UInt8](repeating: 0, count: w * h * 4)
+            for y in 0..<h {
+                for x in 0..<w {
+                    let o = (y * w + x) * 4
+                    if (f == 0 && x < w / 2) || (f == 1 && x >= w / 2) {
+                        frame[o] = 220; frame[o + 1] = 40; frame[o + 2] = 30; frame[o + 3] = 255
+                    }
+                }
+            }
+            try gifWriter.addFrame(rgba8: Data(frame), width: w, height: h, duration: delays[f])
+        }
+        try gifWriter.finish()
+
+        let gifSession = try ImagePreprocessor.ImageSourceSession(path: inGIF.path)
+        let gifOutAPNG = tempDir.appendingPathComponent("gif-cutout.apng")
+        let allFGMask = Data(repeating: 255, count: BEN3ModelSpec.inputSize * BEN3ModelSpec.inputSize)
+        let gifCutoutWriter = try FrameOutputWriter(outputURL: gifOutAPNG, frameCount: 2, mode: .cutout(background: nil, decontaminate: true))
+        for f in 0..<2 {
+            _ = try gifCutoutWriter.appendFrame(mask1024: allFGMask, session: gifSession, frameIndex: f, duration: gifSession.frameDelays[f])
+        }
+        try gifCutoutWriter.finish()
+
+        let gifOutSrc = try XCTUnwrap(CGImageSourceCreateWithURL(gifOutAPNG as CFURL, nil))
+        XCTAssertEqual(CGImageSourceGetCount(gifOutSrc), 2)
+        let gf0 = try XCTUnwrap(CGImageSourceCreateImageAtIndex(gifOutSrc, 0, nil)?.dataProvider?.data as Data?)
+        let gf1 = try XCTUnwrap(CGImageSourceCreateImageAtIndex(gifOutSrc, 1, nil)?.dataProvider?.data as Data?)
+        XCTAssertEqual(sample(gf0, 6, 8)[3], 255)
+        XCTAssertGreaterThan(sample(gf0, 6, 8)[0], 200)
+        XCTAssertEqual(sample(gf0, 24, 8), [0, 0, 0, 0])
+        XCTAssertEqual(sample(gf1, 6, 8), [0, 0, 0, 0])
+        XCTAssertEqual(sample(gf1, 24, 8)[3], 255)
+        XCTAssertGreaterThan(sample(gf1, 24, 8)[0], 200)
     }
 }
