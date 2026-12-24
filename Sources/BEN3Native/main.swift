@@ -21,6 +21,13 @@ struct BEN3Native {
         var decontaminate: Bool = true
         var modelPath: String? = nil
         var noDownload: Bool = false
+        var temporalConsistency: Bool = false
+        /// Forces candidate mask head 0 (the tightest of the three nested heads)
+        /// for every frame of animated inputs; stills ignore it. Off by default.
+        var tightHead: Bool = false
+        var headOverride: Int? = nil
+        /// Opt-in persistent-background cleanup for animated inputs.
+        var backgroundCleanup: Bool = false
         var positionals: [String] = []
 
         var outputMode: BEN3OutputMode {
@@ -86,6 +93,28 @@ struct BEN3Native {
             case "--no-decontaminate":
                 opts.decontaminate = false
                 i = args.index(after: i)
+            case "--temporal-consistency":
+                // Opt-in isolated single-frame mask-spike correction for animated
+                // inputs; off by default (stills and raw mask API unaffected).
+                opts.temporalConsistency = true
+                i = args.index(after: i)
+            case "--tight-head":
+                // Animated inputs only: force candidate head 0 (tightest) for
+                // every frame, so a per-frame classifier switch to a looser
+                // head cannot reintroduce background. Stills ignore it.
+                opts.tightHead = true
+                i = args.index(after: i)
+            case "--background-cleanup":
+                opts.backgroundCleanup = true
+                i = args.index(after: i)
+            case "--head":
+                let next = args.index(after: i)
+                guard next < args.endIndex else { throw CommandError.missingOptionValue(arg) }
+                guard let head = Int(args[next]), (0..<BEN3ModelSpec.candidateMaskCount).contains(head) else {
+                    throw CommandError.invalidOptionValue(arg, args[next])
+                }
+                opts.headOverride = head
+                i = args.index(after: next)
             case "--background", "--bg":
                 let next = args.index(after: i)
                 guard next < args.endIndex else { throw CommandError.missingOptionValue(arg) }
@@ -266,7 +295,11 @@ struct BEN3Native {
                 checkpointURL: resolved.checkpointURL,
                 pairs: [(inputPath: resolved.inputPath, outputPath: resolved.outputPath)],
                 precision: opts.precision,
-                mode: opts.outputMode
+                mode: opts.outputMode,
+                temporalConsistency: opts.temporalConsistency,
+                tightHead: opts.tightHead,
+                headOverride: opts.headOverride,
+                backgroundCleanup: opts.backgroundCleanup
             )
             for result in results { printResult(result) }
 
@@ -277,7 +310,11 @@ struct BEN3Native {
                 checkpointURL: resolved.checkpointURL,
                 pairs: [(inputPath: resolved.inputPath, outputPath: resolved.outputPath)],
                 precision: opts.precision,
-                mode: opts.outputMode
+                mode: opts.outputMode,
+                temporalConsistency: opts.temporalConsistency,
+                tightHead: opts.tightHead,
+                headOverride: opts.headOverride,
+                backgroundCleanup: opts.backgroundCleanup
             )
             for result in results { printResult(result) }
 
@@ -309,7 +346,11 @@ struct BEN3Native {
                 checkpointURL: checkpointURL,
                 pairs: pairs,
                 precision: opts.precision,
-                mode: opts.outputMode
+                mode: opts.outputMode,
+                temporalConsistency: opts.temporalConsistency,
+                tightHead: opts.tightHead,
+                headOverride: opts.headOverride,
+                backgroundCleanup: opts.backgroundCleanup
             )
             for result in results { printResult(result) }
 
@@ -604,6 +645,10 @@ struct BEN3Native {
         let originalSize: Bool?
         let decontaminate: Bool?
         let background: String?
+        let temporalConsistency: Bool?
+        let tightHead: Bool?
+        let headOverride: Int?
+        let backgroundCleanup: Bool?
     }
 
     private static func runServeLoop(checkpointURL: URL, precision: BEN3Precision) throws {
@@ -641,10 +686,13 @@ struct BEN3Native {
                 emitJSON(["ok": false, "error": "Request requires non-empty 'input' and 'output' paths."])
                 continue
             }
-
             do {
                 let mode = try resolveServeMode(req)
-                let result = try engine.process(inputPath: input, outputPath: output, mode: mode)
+                let result = try engine.process(inputPath: input, outputPath: output, mode: mode,
+                                               temporalConsistency: req.temporalConsistency ?? false,
+                                               tightHead: req.tightHead ?? false,
+                                               headOverride: req.headOverride,
+                                               backgroundCleanup: req.backgroundCleanup ?? false)
                 let modeLabel: String
                 switch result.mode {
                 case .mask: modeLabel = "mask"
@@ -700,9 +748,9 @@ struct BEN3Native {
           ben3-native info
           ben3-native download-model [output-path] [--format fp16|int8|pth] [--fp16|--int8|--pth] [--force]
           ben3-native repack [source.pth] [output.ben3] [--format fp16|int8] [--fp16|--int8] [--delete-source] [--force]
-          ben3-native remove-bg [model] <input> <output> [--model <path>] [--no-download] [--precision fp16|fp32|mixed] [--background <#RRGGBB|white|transparent>] [--alpha-only] [--no-decontaminate]
-          ben3-native infer [model] <input> <output> [fp16|fp32|mixed] [--model <path>] [--no-download] [--mode mask|cutout] [--original-size] [--background <#RRGGBB>] [--no-decontaminate]
-          ben3-native infer-batch [model] [--model <path>] [--no-download] [--precision fp16|fp32|mixed] [--mode mask|cutout] [--original-size] [--background <#RRGGBB>] <in-1> <out-1> [<in-2> <out-2> ...]
+          ben3-native remove-bg [model] <input> <output> [--model <path>] [--no-download] [--precision fp16|fp32|mixed] [--background <#RRGGBB|white|transparent>] [--alpha-only] [--no-decontaminate] [--temporal-consistency]
+          ben3-native infer [model] <input> <output> [fp16|fp32|mixed] [--model <path>] [--no-download] [--mode mask|cutout] [--original-size] [--background <#RRGGBB>] [--no-decontaminate] [--temporal-consistency]
+          ben3-native infer-batch [model] [--model <path>] [--no-download] [--precision fp16|fp32|mixed] [--mode mask|cutout] [--original-size] [--background <#RRGGBB>] [--temporal-consistency] <in-1> <out-1> [<in-2> <out-2> ...]
           ben3-native serve [model] [--model <path>] [--no-download] [--precision fp16|fp32|mixed]
           ben3-native encode [model] <input-image> [--model <path>] [--no-download] [--precision fp16|fp32|mixed]
           ben3-native prepare <input-image> <output.ben3f32>
@@ -719,7 +767,20 @@ struct BEN3Native {
         remove-bg outputs a full-resolution transparent RGBA cutout (.png, .apng, .heic, .gif, or ProRes 4444 .mov),
         a solid-background composite (--background #RRGGBB, including .jpg), or an original-size grayscale alpha mask (--alpha-only).
         infer defaults to a 1024x1024 grayscale alpha mask (pass --original-size for native dimensions, or --mode cutout).
+        --temporal-consistency (animated inputs only, off by default) blends a mask that flips
+        for exactly one frame halfway toward the mean of its two neighboring masks; stills,
+        first/last frames, and multi-frame flips are unaffected.
         serve keeps a warm Metal engine alive and processes newline-delimited JSON requests on stdin/stdout.
+        --head 0|1|2 forces a fixed candidate mask head instead of the per-frame classifier
+        (experimental; head choice is otherwise frame-dependent).
+        --background-cleanup (animated inputs only, off by default, stacks with --tight-head
+        and --temporal-consistency) drops persistent, static, border-touching background
+        patches the three candidate heads disagree on; never changes stills or the raw
+        mask interface. Off by default.
+        --tight-head (animated inputs only) forces candidate head 0, the tightest
+        of the three nested heads, for every frame. Prevents the per-frame
+        classifier from switching to a looser head mid-clip (background leak);
+        stills ignore it. Off by default.
         """)
     }
 

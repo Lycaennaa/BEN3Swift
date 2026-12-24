@@ -126,7 +126,9 @@ public enum ImagePreprocessor {
         case imageDimensionsTooLarge
         case bitmapContextCouldNotBeCreated
         case resizeFailed(Int)
-
+        /// Caller-supplied straight-alpha RGBA8 did not match its
+        /// declared dimensions (or the dimensions were invalid).
+        case invalidRGBAData
         public var description: String {
             switch self {
             case .invalidInputPath:
@@ -145,6 +147,8 @@ public enum ImagePreprocessor {
                 return "Could not create an RGB bitmap for the input image."
             case .resizeFailed(let code):
                 return "Accelerate image resize failed with code \(code)."
+            case .invalidRGBAData:
+                return "RGBA8 data does not match its declared dimensions."
             }
         }
     }
@@ -228,6 +232,15 @@ public enum ImagePreprocessor {
         if frameIndex > 0 {
             CGImageSourceRemoveCacheAtIndex(source, frameIndex - 1)
         }
+        let rgba8 = try decodeCGImageToRGBA8(image)
+        return FullResolutionFrame(width: image.width, height: image.height, rgba8: rgba8)
+    }
+
+    /// Decodes one CGImage to straight-alpha RGBA8 bytes. `vImageBuffer_InitWithCGImage`
+    /// is tried first; on failure the premultiplied CGContext fallback is drawn and
+    /// unpremultiplied. Shared by the full-resolution and thumbnail paths so the two
+    /// can never diverge in alpha handling.
+    fileprivate static func decodeCGImageToRGBA8(_ image: CGImage) throws -> Data {
         let width = image.width
         let height = image.height
         let (rowBytes, rowOverflow) = width.multipliedReportingOverflow(by: 4)
@@ -284,7 +297,7 @@ public enum ImagePreprocessor {
         guard decoded else {
             throw PreprocessingError.bitmapContextCouldNotBeCreated
         }
-        return FullResolutionFrame(width: width, height: height, rgba8: rgba)
+        return rgba
     }
 
     fileprivate static func prepareRGBA8(
@@ -293,113 +306,41 @@ public enum ImagePreprocessor {
         frameIndex: Int,
         size: Int
     ) throws -> PreparedRGBA8Image {
-        let meta = try orientedMetadata(source: source, frameCount: frameCount, frameIndex: frameIndex)
-        let width = meta.width
-        let height = meta.height
-        guard size > 0, size <= 4096 else {
-            throw PreprocessingError.imageDimensionsTooLarge
-        }
-
-        let thumbnailOptions: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCache: false,
-            kCGImageSourceShouldCacheImmediately: false,
-            kCGImageSourceThumbnailMaxPixelSize: min(max(width, height), size * 2)
-        ]
-        guard let image = CGImageSourceCreateThumbnailAtIndex(
-            source,
-            frameIndex,
-            thumbnailOptions as CFDictionary
-        ) else {
-            throw PreprocessingError.imageCouldNotBeOpened
-        }
-        if frameIndex > 0 {
-            CGImageSourceRemoveCacheAtIndex(source, frameIndex - 1)
-        }
-
-        let sourceWidth = image.width
-        let sourceHeight = image.height
-        let (rowBytes, rowOverflow) = sourceWidth.multipliedReportingOverflow(by: 4)
-        let (sourceByteCount, sourceOverflow) = rowBytes.multipliedReportingOverflow(by: sourceHeight)
-        guard !rowOverflow, !sourceOverflow, sourceByteCount > 0 else {
-            throw PreprocessingError.imageDimensionsTooLarge
-        }
-        let (targetRowBytes, targetRowOverflow) = size.multipliedReportingOverflow(by: 4)
-        let (targetByteCount, targetByteOverflow) = targetRowBytes.multipliedReportingOverflow(by: size)
-        guard !targetRowOverflow, !targetByteOverflow else {
-            throw PreprocessingError.imageDimensionsTooLarge
-        }
-
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue
-
-        if sourceWidth == size && sourceHeight == size {
-            var rgba = Data(count: targetByteCount)
-            let ok = rgba.withUnsafeMutableBytes { dst -> Bool in
-                guard let base = dst.baseAddress,
-                      let context = CGContext(
-                        data: base,
-                        width: size,
-                        height: size,
-                        bitsPerComponent: 8,
-                        bytesPerRow: targetRowBytes,
-                        space: colorSpace,
-                        bitmapInfo: bitmapInfo
-                      ) else {
-                    return false
-                }
-                context.interpolationQuality = .high
-                context.draw(image, in: CGRect(x: 0, y: 0, width: size, height: size))
-                return true
+        // Preserve the original CLI's downsample-at-decode benefit
+        // only where it matters: a source whose long edge exceeds
+        // 2x the model size is pre-downsampled by ImageIO (its
+        // high-quality thumbnail path, as the original
+        // `prepareRGBA8` did) to at most 2x the model size, then
+        // finished through the one shared preparation
+        // (`prepareModelInput`) so the file path and the in-memory
+        // path feed the model identical pixels for identical
+        // straight RGBA input. Sources at or below that bound
+        // decode at full resolution, so their model input is
+        // byte-identical to the direct path's.
+        let meta = try orientedMetadata(source: source, frameCount: frameCount,
+                                        frameIndex: frameIndex)
+        if max(meta.width, meta.height) > 2 * size {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: false,
+                kCGImageSourceThumbnailMaxPixelSize: 2 * size
+            ]
+            guard let image = CGImageSourceCreateThumbnailAtIndex(
+                source, frameIndex, options as CFDictionary) else {
+                throw PreprocessingError.imageCouldNotBeOpened
             }
-            guard ok else { throw PreprocessingError.bitmapContextCouldNotBeCreated }
-            return PreparedRGBA8Image(size: size, rgba8: rgba)
+            if frameIndex > 0 {
+                CGImageSourceRemoveCacheAtIndex(source, frameIndex - 1)
+            }
+            let rgba = try decodeCGImageToRGBA8(image)
+            return try prepareModelInput(pixels: rgba, width: image.width, height: image.height, size: size)
         }
-
-        // Allocate the temporary decode bitmap via mmap/munmap so 100% of its pages (up to 16 MiB)
-        // return to the OS immediately after vImageScale_ARGB8888 instead of lingering in malloc caches.
-        let rawSrc = mmap(nil, sourceByteCount, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
-        guard rawSrc != MAP_FAILED, let srcBase = rawSrc else {
-            throw PreprocessingError.bitmapContextCouldNotBeCreated
-        }
-        defer { munmap(srcBase, sourceByteCount) }
-
-        guard let context = CGContext(
-            data: srcBase,
-            width: sourceWidth,
-            height: sourceHeight,
-            bitsPerComponent: 8,
-            bytesPerRow: rowBytes,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo
-        ) else {
-            throw PreprocessingError.bitmapContextCouldNotBeCreated
-        }
-        context.interpolationQuality = .high
-        context.draw(image, in: CGRect(x: 0, y: 0, width: sourceWidth, height: sourceHeight))
-
-        var rgba = Data(count: targetByteCount)
-        let resizeError: vImage_Error = rgba.withUnsafeMutableBytes { dstBuf in
-            guard let dstBase = dstBuf.baseAddress else { return kvImageMemoryAllocationError }
-            var src = vImage_Buffer(
-                data: srcBase,
-                height: vImagePixelCount(sourceHeight),
-                width: vImagePixelCount(sourceWidth),
-                rowBytes: rowBytes
-            )
-            var dst = vImage_Buffer(
-                data: dstBase,
-                height: vImagePixelCount(size),
-                width: vImagePixelCount(size),
-                rowBytes: targetRowBytes
-            )
-            return vImageScale_ARGB8888(&src, &dst, nil, vImage_Flags(kvImageHighQualityResampling))
-        }
-        guard resizeError == kvImageNoError else {
-            throw PreprocessingError.resizeFailed(resizeError)
-        }
-        return PreparedRGBA8Image(size: size, rgba8: rgba)
+        let decoded = try decodeFullResolutionRGBA8(
+            source: source, frameCount: frameCount, frameIndex: frameIndex)
+        return try prepareModelInput(pixels: decoded.rgba8, width: decoded.width,
+                                    height: decoded.height, size: size)
     }
 
     fileprivate static func prepare(

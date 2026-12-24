@@ -69,9 +69,10 @@ public final class BEN3Engine {
         }
     }
 
-    private let weights: BEN3WeightStore
-    private let runtime: MetalRuntime
-    private let encoder: DINOv3Encoder
+    let weights: BEN3WeightStore
+    let runtime: MetalRuntime
+    let encoder: DINOv3Encoder
+    let decoder: DPTDecoder
 
     public let precision: BEN3Precision
     public var deviceName: String { runtime.device.name }
@@ -81,7 +82,7 @@ public final class BEN3Engine {
         return "pth-fp32"
     }
 
-    public init(checkpointURL: URL, precision: BEN3Precision = .fp16) throws {
+    public init(checkpointURL: URL, precision: BEN3Precision = .fp16, convCacheEnabled: Bool = true) throws {
         let weights = try BEN3WeightStore(url: checkpointURL)
         try weights.validatePrecision(precision)
         weights.beginPageCachePrefetch()
@@ -90,6 +91,7 @@ public final class BEN3Engine {
         self.weights = weights
         self.runtime = runtime
         self.encoder = encoder
+        self.decoder = try DPTDecoder(runtime: runtime, weights: weights, convCacheEnabled: convCacheEnabled)
         self.precision = precision
     }
 
@@ -154,11 +156,17 @@ public final class BEN3Engine {
     }
 
     /// Processes a single image or animated file (GIF/APNG) using this warm engine and writes
-    /// the requested mask or background-removed cutout.
+    /// the requested mask or background-removed cutout. `temporalConsistency` is off by
+    /// default; when enabled for multi-frame inputs it only corrects an isolated
+    /// single-frame mask flip toward the mean of its two neighboring masks.
     public func process(
         inputPath: String,
         outputPath: String,
-        mode: BEN3OutputMode
+        mode: BEN3OutputMode,
+        temporalConsistency: Bool = false,
+        tightHead: Bool = false,
+        headOverride: Int? = nil,
+        backgroundCleanup: Bool = false
     ) throws -> BEN3ProcessResult {
         try Self.validatePaths([(inputPath, outputPath)])
         let session = try ImagePreprocessor.ImageSourceSession(path: inputPath)
@@ -167,14 +175,22 @@ public final class BEN3Engine {
             session: session,
             outputURL: outputURL,
             mode: mode,
-            prefetchedFirstFrame: nil
+            prefetchedFirstFrame: nil,
+            temporalConsistency: temporalConsistency,
+            tightHead: tightHead,
+            headOverride: headOverride,
+            backgroundCleanup: backgroundCleanup
         )
     }
 
     /// Processes multiple input/output pairs sequentially on this warm engine.
     public func processBatch(
         pairs: [(inputPath: String, outputPath: String)],
-        mode: BEN3OutputMode
+        mode: BEN3OutputMode,
+        temporalConsistency: Bool = false,
+        tightHead: Bool = false,
+        headOverride: Int? = nil,
+        backgroundCleanup: Bool = false
     ) throws -> [BEN3ProcessResult] {
         try Self.validatePaths(pairs)
         var results: [BEN3ProcessResult] = []
@@ -182,13 +198,14 @@ public final class BEN3Engine {
         for pair in pairs {
             let session = try ImagePreprocessor.ImageSourceSession(path: pair.inputPath)
             let outputURL = URL(fileURLWithPath: pair.outputPath).standardizedFileURL
-            results.append(try runJob(session: session, outputURL: outputURL, mode: mode, prefetchedFirstFrame: nil))
+            results.append(try runJob(session: session, outputURL: outputURL, mode: mode, prefetchedFirstFrame: nil, temporalConsistency: temporalConsistency, tightHead: tightHead, headOverride: headOverride, backgroundCleanup: backgroundCleanup))
         }
         return results
     }
 
     public func purgeTransientCaches() {
         runtime.purgeScratchHeaps()
+        decoder.purgePreparedConvCache()
     }
 
     // MARK: - Low-Memory One-Shot CLI Fast Path
@@ -199,7 +216,11 @@ public final class BEN3Engine {
         checkpointURL: URL,
         pairs: [(inputPath: String, outputPath: String)],
         precision: BEN3Precision,
-        mode: BEN3OutputMode
+        mode: BEN3OutputMode,
+        temporalConsistency: Bool = false,
+        tightHead: Bool = false,
+        headOverride: Int? = nil,
+        backgroundCleanup: Bool = false
     ) throws -> [BEN3ProcessResult] {
         try validatePaths(pairs)
         guard !pairs.isEmpty else { return [] }
@@ -248,11 +269,10 @@ public final class BEN3Engine {
                     var image: PreparedRGBA8Image? = try takeFirstFrame()
                     return try encoder.run(consumingImage: &image, weights: weights)
                 }
-                return try DPTDecoder.runMaskBytes(
-                    runtime: runtime,
-                    weights: weights,
-                    features: &features
-                )
+                // Single-frame fast path: head overrides are animated-only,
+                // so the classifier decides here regardless of the flag.
+                let decoder = try DPTDecoder(runtime: runtime, weights: weights)
+                return try decoder.runMaskBytes(features: &features)
             }
             let writer = try FrameOutputWriter(outputURL: outputURL, frameCount: 1, mode: mode)
             let (outW, outH) = try writer.appendFrame(
@@ -280,7 +300,11 @@ public final class BEN3Engine {
                 session: session,
                 outputURL: outputURL,
                 mode: mode,
-                prefetchedFirstFrame: idx == 0 ? takeFirstFrame : nil
+                prefetchedFirstFrame: idx == 0 ? takeFirstFrame : nil,
+                temporalConsistency: temporalConsistency,
+                tightHead: tightHead,
+                headOverride: headOverride,
+                backgroundCleanup: backgroundCleanup
             )
             results.append(result)
         }
@@ -292,47 +316,121 @@ public final class BEN3Engine {
     private func inferFrameMask(
         session: ImagePreprocessor.ImageSourceSession,
         frameIndex: Int,
-        prefetchedFirstFrame: (() throws -> PreparedRGBA8Image)?
+        prefetchedFirstFrame: (() throws -> PreparedRGBA8Image)?,
+        headOverride: Int? = nil
     ) throws -> Data {
         var features = try autoreleasepool { () throws -> [DINOv3Encoder.Feature] in
             var image: PreparedRGBA8Image? = try prefetchedFirstFrame?() ?? session.prepareRGBA8(frameIndex: frameIndex)
             return try encoder.run(consumingImage: &image, weights: weights)
         }
-        return try DPTDecoder.runMaskBytes(
-            runtime: runtime,
-            weights: weights,
-            features: &features
-        )
+        return try decoder.runMaskBytes(features: &features, headOverride: headOverride)
+    }
+
+    /// Decodes all three candidate heads for one frame when cleanup
+    /// is enabled; the selected mask is `candidates[selected]`.
+    private func inferFrameCandidates(
+        session: ImagePreprocessor.ImageSourceSession,
+        frameIndex: Int,
+        prefetchedFirstFrame: (() throws -> PreparedRGBA8Image)?,
+        headOverride: Int? = nil
+    ) throws -> (candidates: [Data], selected: Int, source: PreparedRGBA8Image) {
+        var image: PreparedRGBA8Image? = try prefetchedFirstFrame?() ?? session.prepareRGBA8(frameIndex: frameIndex)
+        var prepared = image
+        let features = try autoreleasepool { () throws -> [DINOv3Encoder.Feature] in
+            return try encoder.run(consumingImage: &image, weights: weights)
+        }
+        var mutableFeatures = features
+        let result = try decoder.runAllMaskBytes(features: &mutableFeatures, headOverride: headOverride)
+        guard let source = prepared else { throw EngineError.invalidOutputPaths }
+        return (result.candidates, result.selected, source)
     }
 
     private func runJob(
         session: ImagePreprocessor.ImageSourceSession,
         outputURL: URL,
         mode: BEN3OutputMode,
-        prefetchedFirstFrame: (() throws -> PreparedRGBA8Image)?
+        prefetchedFirstFrame: (() throws -> PreparedRGBA8Image)?,
+        temporalConsistency: Bool,
+        tightHead: Bool = false,
+        headOverride: Int? = nil,
+        backgroundCleanup: Bool = false
     ) throws -> BEN3ProcessResult {
         let start = CFAbsoluteTimeGetCurrent()
         let frameCount = session.frameDelays.count
+        // Head overrides apply to animated inputs only; a still keeps the
+        // classifier's choice so single-image behavior is unchanged.
+        let effectiveHeadOverride = BEN3ModelSpec.effectiveHeadOverride(
+            tightHead: tightHead, headOverride: headOverride, frameCount: frameCount
+        )
         let writer = try FrameOutputWriter(outputURL: outputURL, frameCount: frameCount, mode: mode)
         var finalWidth = BEN3ModelSpec.inputSize
         var finalHeight = BEN3ModelSpec.inputSize
-
+        // Temporal consistency buffers at most two raw 1024x1024 masks in the
+        // sequencer (previous + one pending); the writer still receives every
+        // frame in order. Disabled or short clips write straight through.
+        var sequencer = FrameOutputPipeline.TemporalMaskSequencer()
+        func emitMask(_ index: Int, _ mask: Data) throws {
+            let (w, h) = try writer.appendFrame(
+                mask1024: mask, session: session, frameIndex: index,
+                duration: session.frameDelays[index]
+            )
+            finalWidth = w; finalHeight = h
+        }
+        // Opt-in background cleanup needs each frame's three heads and
+        // the previous frame's source. Stills and two-frame clips use
+        // the single-mask path untouched.
+        let cleanupActive = backgroundCleanup && frameCount > 2
+        var cleanupSequencer = FrameOutputPipeline.BackgroundCleanupSequencer(policy: .standard)
         for frameIndex in 0..<frameCount {
             try autoreleasepool {
+                if cleanupActive {
+                    let frame = try inferFrameCandidates(
+                        session: session, frameIndex: frameIndex,
+                        prefetchedFirstFrame: frameIndex == 0 ? prefetchedFirstFrame : nil,
+                        headOverride: effectiveHeadOverride)
+                    let chosen = frame.candidates[frame.selected]
+                    if temporalConsistency {
+                        try cleanupSequencer.push(frameIndex: frameIndex, totalFrames: frameCount,
+                                                  mask: chosen, candidates: frame.candidates,
+                                                  source: frame.source.rgba8) { idx, cleaned in
+                            try sequencer.push(frameIndex: idx, totalFrames: frameCount,
+                                               mask: cleaned, emit: emitMask)
+                        }
+                    } else {
+                        try cleanupSequencer.push(frameIndex: frameIndex, totalFrames: frameCount,
+                                                  mask: chosen, candidates: frame.candidates,
+                                                  source: frame.source.rgba8,
+                                                  emit: emitMask)
+                    }
+                    return
+                }
                 let mask1024 = try inferFrameMask(
                     session: session,
                     frameIndex: frameIndex,
-                    prefetchedFirstFrame: frameIndex == 0 ? prefetchedFirstFrame : nil
+                    prefetchedFirstFrame: frameIndex == 0 ? prefetchedFirstFrame : nil,
+                    headOverride: effectiveHeadOverride
                 )
-                let (w, h) = try writer.appendFrame(
-                    mask1024: mask1024,
-                    session: session,
-                    frameIndex: frameIndex,
-                    duration: session.frameDelays[frameIndex]
-                )
-                finalWidth = w
-                finalHeight = h
+                if temporalConsistency {
+                    try sequencer.push(frameIndex: frameIndex, totalFrames: frameCount,
+                                       mask: mask1024, emit: emitMask)
+                } else {
+                    try emitMask(frameIndex, mask1024)
+                }
             }
+        }
+        if cleanupActive, temporalConsistency {
+            // Flush cleanup first (in order), feeding each emitted
+            // frame through the temporal sequencer, then flush the
+            // temporal sequencer's pending frame.
+            try cleanupSequencer.finish { idx, cleaned in
+                try sequencer.push(frameIndex: idx, totalFrames: frameCount,
+                                   mask: cleaned, emit: emitMask)
+            }
+            try sequencer.finish(emit: emitMask)
+        } else if cleanupActive {
+            try cleanupSequencer.finish(emit: emitMask)
+        } else if temporalConsistency {
+            try sequencer.finish(emit: emitMask)
         }
         try writer.finish()
         runtime.purgeScratchHeaps()

@@ -110,7 +110,185 @@ enum FrameOutputPipeline {
         }
         return rgba
     }
+
+    /// Corrects a single 1024x1024 mask whose subject segmentation flips for one frame
+    /// (e.g. a blanket or background patch included only in this frame). Only fires when
+    /// the two neighboring masks agree with each other but both strongly disagree with
+    /// the current mask — the signature of an isolated model error rather than genuine
+    /// motion (where the neighbors also diverge). When it fires, the current mask is
+    /// blended halfway toward the neighbor median; sustained mode flips (2+ frames)
+    /// and moving subjects are untouched, and the source frame is never changed, so
+    /// no intentional detail or motion is blurred away.
+    static func correctIsolatedMaskSpike(
+        current: Data,
+        previous: Data,
+        next: Data
+    ) -> Data {
+        guard current.count == previous.count, current.count == next.count,
+              current.count == BEN3ModelSpec.inputSize * BEN3ModelSpec.inputSize else {
+            return current
+        }
+        var neighborAgreement = 0
+        var spikeScore = 0
+        current.withUnsafeBytes { cur in
+            previous.withUnsafeBytes { prev in
+                next.withUnsafeBytes { nxt in
+                    let c = cur.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                    let p = prev.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                    let n = nxt.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                    for i in 0..<current.count {
+                        let diffPrev = c[i] >= p[i] ? c[i] - p[i] : p[i] - c[i]
+                        let diffNext = c[i] >= n[i] ? c[i] - n[i] : n[i] - c[i]
+                        let diffNeighbors = p[i] >= n[i] ? p[i] - n[i] : n[i] - p[i]
+                        neighborAgreement += Int(diffNeighbors)
+                        spikeScore += Int(diffPrev < diffNext ? diffPrev : diffNext)
+                    }
+                }
+            }
+        }
+        // Mean absolute deviation thresholds, calibrated against real animated
+        // cutouts: neighbors agreeing within 24 gray levels while the current
+        // frame deviates by at least 48 from each neighbor.
+        guard Double(neighborAgreement) / Double(current.count) <= 24.0,
+              Double(spikeScore) / Double(current.count) >= 48.0 else {
+            return current
+        }
+        var corrected = Data(capacity: current.count)
+        current.withUnsafeBytes { cur in
+            previous.withUnsafeBytes { prev in
+                next.withUnsafeBytes { nxt in
+                    let c = cur.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                    let p = prev.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                    let n = nxt.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                    for i in 0..<current.count {
+                        // Blend halfway toward the mean of the two neighbor masks.
+                        corrected.append(UInt8((UInt16(c[i]) * 2 + UInt16(p[i]) + UInt16(n[i])) >> 2))
+                    }
+                }
+            }
+        }
+        return corrected
+    }
+
+    /// One-frame-delay sequencer for opt-in temporal consistency. Holds at most the
+    /// previous mask and one pending mask (never all frames), writes frame 0
+    /// immediately, and flushes the final pending frame only on `finish()` so a
+    /// two-frame clip passes through untouched. The corrected (or, at the
+    /// boundaries, untouched) mask is emitted via `emit(frameIndex, mask)`.
+    struct TemporalMaskSequencer {
+        private var previousMask: Data?
+        private var pendingMask: Data?
+        private var pendingIndex = 0
+
+        /// Emits the given frame unless a successor is still needed to decide
+        /// whether it is an isolated spike. For a still or two-frame clip every
+        /// frame passes through immediately; `totalFrames` is the known count.
+        mutating func push(frameIndex: Int, totalFrames: Int, mask: Data,
+                           emit: (Int, Data) throws -> Void) throws {
+            guard totalFrames > 2 else {
+                try emit(frameIndex, mask)
+                return
+            }
+            if frameIndex == 0 {
+                try emit(0, mask)
+                previousMask = mask
+            } else if let pending = pendingMask, let previous = previousMask {
+                try emit(pendingIndex, FrameOutputPipeline.correctIsolatedMaskSpike(
+                    current: pending, previous: previous, next: mask))
+                previousMask = pending
+                pendingMask = mask
+                pendingIndex = frameIndex
+            } else {
+                pendingMask = mask
+                pendingIndex = frameIndex
+            }
+        }
+
+        /// Flushes the final pending frame (never corrected: no next neighbor).
+        /// No-op when nothing is pending or for a pass-through clip.
+        mutating func finish(emit: (Int, Data) throws -> Void) throws {
+            if let pending = pendingMask {
+                try emit(pendingIndex, pending)
+                pendingMask = nil
+            }
+        }
+    }
+
+    /// Bounded-memory sequencer for opt-in background cleanup. Holds
+    /// only the previous two frames (never all frames, never all
+    /// heads beyond one frame). Two-frame delay so every emitted
+    /// frame is cleaned against *both* neighbours: a region present
+    /// in only one frame is a model glitch, not a subject. Frame 0
+    /// is cleaned against frame 1; the final two frames flush on
+    /// `finish()` with the last available neighbour evidence.
+    struct BackgroundCleanupSequencer {
+        private let policy: BackgroundCleanupPolicy
+        private var queue: [(index: Int, mask: Data, candidates: [Data], source: Data)] = []
+        private var predecessor: (mask: Data, source: Data)?
+
+        init(policy: BackgroundCleanupPolicy) { self.policy = policy }
+
+        mutating func push(frameIndex: Int, totalFrames: Int, mask: Data,
+                           candidates: [Data], source: Data,
+                           emit: (Int, Data) throws -> Void) throws {
+            guard totalFrames > 2 else {
+                try emit(frameIndex, mask)
+                return
+            }
+            queue.append((frameIndex, mask, candidates, source))
+            // Emit the oldest once it has both neighbours: the
+            // predecessor (retained separately) and the queue head.
+            guard queue.count >= 3 else { return }
+            let first = queue.removeFirst()
+            let cleaned = BackgroundContamination.clean(
+                mask: first.mask, candidates: first.candidates,
+                neighborMask: queue[0].mask, neighborSource: queue[0].source,
+                source: first.source,
+                width: BEN3ModelSpec.inputSize, height: BEN3ModelSpec.inputSize,
+                policy: policy,
+                prevMask: predecessor?.mask, prevSource: predecessor?.source)
+            try emit(first.index, cleaned)
+            predecessor = (first.mask, first.source)
+        }
+
+        /// Flushes the held frames in order. Each frame except the
+        /// last is cleaned against its successor (and its
+        /// predecessor when available); the last frame is emitted
+        /// unchanged (no successor evidence exists).
+        mutating func finish(emit: (Int, Data) throws -> Void) throws {
+            while queue.count > 1 {
+                let first = queue.removeFirst()
+                let cleaned = BackgroundContamination.clean(
+                    mask: first.mask, candidates: first.candidates,
+                    neighborMask: queue[0].mask, neighborSource: queue[0].source,
+                    source: first.source,
+                    width: BEN3ModelSpec.inputSize, height: BEN3ModelSpec.inputSize,
+                    policy: policy,
+                    prevMask: predecessor?.mask, prevSource: predecessor?.source)
+                try emit(first.index, cleaned)
+                predecessor = (first.mask, first.source)
+            }
+            // The last frame has no successor, but it does have a
+            // predecessor: clean it against the predecessor so a
+            // patch that only the final frame includes is removed
+            // the same way as every other frame.
+            if queue.count == 1, let pred = predecessor {
+                let f = queue[0]
+                let cleaned = BackgroundContamination.clean(
+                    mask: f.mask, candidates: f.candidates,
+                    neighborMask: pred.mask, neighborSource: pred.source,
+                    source: f.source,
+                    width: BEN3ModelSpec.inputSize, height: BEN3ModelSpec.inputSize,
+                    policy: policy)
+                try emit(f.index, cleaned)
+            } else {
+                for f in queue { try emit(f.index, f.mask) }
+            }
+            queue.removeAll()
+        }
+    }
 }
+
 
 /// Type-safe frame output sink unifying still image and streaming animated serialization.
 /// Mode-to-writer binding is locked at initialization so incompatible combinations are unrepresentable.
