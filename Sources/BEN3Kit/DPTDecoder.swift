@@ -45,6 +45,7 @@ final class DPTDecoder {
         case invalidTensorShape(String)
         case invalidFeatureCount
         case missingOutput
+        case invalidHeadOverride(Int)
 
         var description: String {
             switch self {
@@ -58,66 +59,81 @@ final class DPTDecoder {
                 return "DPT decoder expected four DINOv3 feature tensors."
             case .missingOutput:
                 return "Metal decoder did not produce the DPT masks and scores."
+            case .invalidHeadOverride(let index):
+                return "Invalid candidate mask head \(index); expected 0..<\(BEN3ModelSpec.candidateMaskCount)."
             }
         }
     }
 
-    init(runtime: MetalRuntime, weights: BEN3WeightStore) throws {
+    init(runtime: MetalRuntime, weights: BEN3WeightStore, convCacheEnabled: Bool = true) throws {
         self.runtime = runtime
         self.weights = weights
-        self.preparer = DPTWeightPreparer(runtime: runtime, weights: weights)
+        self.preparer = DPTWeightPreparer(runtime: runtime, weights: weights, cacheEnabled: convCacheEnabled)
         try validateCandidateHeads()
     }
 
-    static func runMaskBytes(
-        runtime: MetalRuntime,
-        weights: BEN3WeightStore,
-        features: inout [DINOv3Encoder.Feature]
-    ) throws -> Data {
+    /// Release the cached prepared convs (weight buffers) so the
+    /// process can return memory on mobile. The next inference
+    /// rebuilds them; outputs are identical.
+    func purgePreparedConvCache() {
+        preparer.purgeCache()
+    }
+
+    // MARK: - Entry points. One scale chain; the single-mask and
+    // all-heads variants differ only in which tail result is
+    // returned, so both delegate to `decode`. The preparer (and
+    // its conv cache) is owned by this decoder and reused
+    // across frames.
+
+    func runMaskBytes(features: inout [DINOv3Encoder.Feature], headOverride: Int? = nil) throws -> Data {
+        let result = try decode(features: &features, headOverride: headOverride)
+        return result.candidates[result.selected]
+    }
+
+    func runAllMaskBytes(features: inout [DINOv3Encoder.Feature], headOverride: Int? = nil) throws -> (candidates: [Data], selected: Int) {
+        try decode(features: &features, headOverride: headOverride)
+    }
+
+    private func decode(features: inout [DINOv3Encoder.Feature], headOverride: Int? = nil) throws -> (candidates: [Data], selected: Int) {
         guard features.count == 4 else { throw DecoderError.invalidFeatureCount }
-        let decoder = try DPTDecoder(runtime: runtime, weights: weights)
         defer {
-            if let b = decoder.fp32ColBuf { MetalRuntime.purgeBufferIfStandalone(b) }
-            if let b = decoder.fp32OutBuf { MetalRuntime.purgeBufferIfStandalone(b) }
+            // Keep fp32ColBuf/fp32OutBuf allocated across frames:
+            // encodeConv reuses them, and purging a heap buffer
+            // (makeAliasable) can recycle its pages under the live
+            // buffer object. purgeScratchHeaps is still safe.
             runtime.purgeScratchHeaps()
         }
-
         let path4At64 = try autoreleasepool { () throws -> MPSImage in
-            let out = try decoder.runScale4(f3: features[3])
+            let out = try runScale4(f3: features[3])
             features[3].purge()
             features.removeLast()
             runtime.purgeScratchHeaps()
             return out
         }
-
         let path3At64 = try autoreleasepool { () throws -> MPSImage in
-            let out = try decoder.runScale3(f2: features[2], path4At64: path4At64)
+            let out = try runScale3(f2: features[2], path4At64: path4At64)
             features[2].purge()
             features.removeLast()
             MetalRuntime.purgeTextureIfStandalone(path4At64.texture)
             runtime.purgeScratchHeaps()
             return out
         }
-
         let path2At128 = try autoreleasepool { () throws -> MPSImage in
-            let out = try decoder.runScale2(f1: features[1], path3At64: path3At64)
+            let out = try runScale2(f1: features[1], path3At64: path3At64)
             features[1].purge()
             features.removeLast()
             MetalRuntime.purgeTextureIfStandalone(path3At64.texture)
             runtime.purgeScratchHeaps()
             return out
         }
-
         return try autoreleasepool {
-            let maskBytes = try decoder.runFusedFineAndTail(
-                feature0: features[0],
-                path2At128: path2At128
-            )
+            let result = try runFusedFineAndTailImpl(
+                feature0: features[0], path2At128: path2At128, headOverride: headOverride)
             features[0].purge()
             features.removeAll(keepingCapacity: false)
             MetalRuntime.purgeTextureIfStandalone(path2At128.texture)
             runtime.purgeScratchHeaps()
-            return maskBytes
+            return result
         }
     }
 
@@ -230,8 +246,8 @@ final class DPTDecoder {
             let tF3 = try runtime.makeTextureImage(width: 64, height: 64, channels: 768)
             let out = try runtime.makeTextureImage(width: 64, height: 64, channels: 1024)
             defer { MetalRuntime.purgeTextureIfStandalone(tF3.texture) }
-            let proj3 = try preparer.makeConv(weightName: "seg_head.projects.3.weight", biasName: "seg_head.projects.3.bias")
-            defer { proj3.purge() }
+            let (proj3, proj3Owned) = try preparer.makeConv(weightName: "seg_head.projects.3.weight", biasName: "seg_head.projects.3.bias")
+            defer { preparer.release(proj3, owned: proj3Owned) }
             try executeSync { cb in
                 try self.encodeTokensToTex(cb: cb, feature: f3, startRow64: 0, dst: tF3, height: 64)
                 try self.encodeConv(cb: cb, conv: proj3, src: tF3, dst: out)
@@ -244,14 +260,14 @@ final class DPTDecoder {
         for q in 0..<4 {
             try autoreleasepool {
                 let range = (q * 256)..<((q + 1) * 256)
-                let conv = try preparer.makeConv(
+                let (conv, convOwned) = try preparer.makeConv(
                     weightName: "seg_head.resize_layers.3.weight",
                     biasName: "seg_head.resize_layers.3.bias",
                     outChannelRange: range,
                     stride: 2,
                     pad: 1
                 )
-                defer { conv.purge() }
+                defer { preparer.release(conv, owned: convOwned) }
                 try executeSync { cb in
                     try self.encodeConv(cb: cb, conv: conv, src: tS4, dst: tS4Down, dstChannelOffset: q * 256)
                 }
@@ -261,8 +277,8 @@ final class DPTDecoder {
 
         let tL4 = try autoreleasepool { () throws -> MPSImage in
             let out = try runtime.makeTextureImage(width: 32, height: 32, channels: 256)
-            let l4Conv = try preparer.makeConv(weightName: "seg_head.scratch.layer4_rn.weight", biasName: nil)
-            defer { l4Conv.purge() }
+            let (l4Conv, l4ConvOwned) = try preparer.makeConv(weightName: "seg_head.scratch.layer4_rn.weight", biasName: nil)
+            defer { preparer.release(l4Conv, owned: l4ConvOwned) }
             try executeSync { cb in
                 try self.encodeConv(cb: cb, conv: l4Conv, src: tS4Down, dst: out)
             }
@@ -277,8 +293,8 @@ final class DPTDecoder {
         try autoreleasepool {
             let tOut32 = try runtime.makeTextureImage(width: 32, height: 32, channels: 256)
             defer { MetalRuntime.purgeTextureIfStandalone(tOut32.texture) }
-            let outConv = try preparer.makeConv(weightName: "seg_head.scratch.refinenet4.out_conv.weight", biasName: "seg_head.scratch.refinenet4.out_conv.bias")
-            defer { outConv.purge() }
+            let (outConv, outConvOwned) = try preparer.makeConv(weightName: "seg_head.scratch.refinenet4.out_conv.weight", biasName: "seg_head.scratch.refinenet4.out_conv.bias")
+            defer { preparer.release(outConv, owned: outConvOwned) }
             try executeSync { cb in
                 try self.encodeConv(cb: cb, conv: outConv, src: tRcu2, dst: tOut32)
                 try self.encodeBilinear2x(cb: cb, src: tOut32, dst: path4At64)
@@ -296,8 +312,8 @@ final class DPTDecoder {
             let tF2 = try runtime.makeTextureImage(width: 64, height: 64, channels: 768)
             let out = try runtime.makeTextureImage(width: 64, height: 64, channels: 1024)
             defer { MetalRuntime.purgeTextureIfStandalone(tF2.texture) }
-            let proj2 = try preparer.makeConv(weightName: "seg_head.projects.2.weight", biasName: "seg_head.projects.2.bias")
-            defer { proj2.purge() }
+            let (proj2, proj2Owned) = try preparer.makeConv(weightName: "seg_head.projects.2.weight", biasName: "seg_head.projects.2.bias")
+            defer { preparer.release(proj2, owned: proj2Owned) }
             try executeSync { cb in
                 try self.encodeTokensToTex(cb: cb, feature: f2, startRow64: 0, dst: tF2, height: 64)
                 try self.encodeConv(cb: cb, conv: proj2, src: tF2, dst: out)
@@ -307,8 +323,8 @@ final class DPTDecoder {
 
         let tL3 = try autoreleasepool { () throws -> MPSImage in
             let out = try runtime.makeTextureImage(width: 64, height: 64, channels: 256)
-            let l3Conv = try preparer.makeConv(weightName: "seg_head.scratch.layer3_rn.weight", biasName: nil)
-            defer { l3Conv.purge() }
+            let (l3Conv, l3ConvOwned) = try preparer.makeConv(weightName: "seg_head.scratch.layer3_rn.weight", biasName: nil)
+            defer { preparer.release(l3Conv, owned: l3ConvOwned) }
             try executeSync { cb in
                 try self.encodeConv(cb: cb, conv: l3Conv, src: tS3, dst: out)
             }
@@ -330,8 +346,8 @@ final class DPTDecoder {
 
         let path3At64 = try runtime.makeTextureImage(width: 64, height: 64, channels: 256)
         try autoreleasepool {
-            let outConv = try preparer.makeConv(weightName: "seg_head.scratch.refinenet3.out_conv.weight", biasName: "seg_head.scratch.refinenet3.out_conv.bias")
-            defer { outConv.purge() }
+            let (outConv, outConvOwned) = try preparer.makeConv(weightName: "seg_head.scratch.refinenet3.out_conv.weight", biasName: "seg_head.scratch.refinenet3.out_conv.bias")
+            defer { preparer.release(outConv, owned: outConvOwned) }
             try executeSync { cb in
                 try self.encodeConv(cb: cb, conv: outConv, src: tRcu2, dst: path3At64)
             }
@@ -349,18 +365,18 @@ final class DPTDecoder {
         let (h64, scale2Plans) = Self.makeScale2StripPlans(stripCount: 8)
         let h128 = h64 * 2
 
-        let proj1 = try preparer.makeConv(weightName: "seg_head.projects.1.weight", biasName: "seg_head.projects.1.bias")
-        let r1Conv = try preparer.makeResizePixelShuffleConv(weightName: "seg_head.resize_layers.1.weight", stride: 2)
+        let (proj1, proj1Owned) = try preparer.makeConv(weightName: "seg_head.projects.1.weight", biasName: "seg_head.projects.1.bias")
+        let (r1Conv, r1ConvOwned) = try preparer.makeResizePixelShuffleConv(weightName: "seg_head.resize_layers.1.weight", stride: 2)
         let r1Bias = try preparer.makeFloatBuffer(name: "seg_head.resize_layers.1.bias", expected: 512)
-        let l2Conv = try preparer.makeConv(weightName: "seg_head.scratch.layer2_rn.weight", biasName: nil)
-        let rcu1C1 = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet2.resConfUnit1.conv1", applyRelu: true)
-        let rcu1C2 = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet2.resConfUnit1.conv2", applyRelu: false)
-        let rcu2C1 = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet2.resConfUnit2.conv1", applyRelu: true)
-        let rcu2C2 = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet2.resConfUnit2.conv2", applyRelu: false)
-        let outConv2 = try preparer.makeConv(weightName: "seg_head.scratch.refinenet2.out_conv.weight", biasName: "seg_head.scratch.refinenet2.out_conv.bias")
+        let (l2Conv, l2ConvOwned) = try preparer.makeConv(weightName: "seg_head.scratch.layer2_rn.weight", biasName: nil)
+        let (rcu1C1, rcu1C1Owned) = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet2.resConfUnit1.conv1", applyRelu: true)
+        let (rcu1C2, rcu1C2Owned) = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet2.resConfUnit1.conv2", applyRelu: false)
+        let (rcu2C1, rcu2C1Owned) = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet2.resConfUnit2.conv1", applyRelu: true)
+        let (rcu2C2, rcu2C2Owned) = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet2.resConfUnit2.conv2", applyRelu: false)
+        let (outConv2, outConv2Owned) = try preparer.makeConv(weightName: "seg_head.scratch.refinenet2.out_conv.weight", biasName: "seg_head.scratch.refinenet2.out_conv.bias")
         defer {
-            proj1.purge(); r1Conv.purge(); MetalRuntime.purgeBufferIfStandalone(r1Bias)
-            l2Conv.purge(); rcu1C1.purge(); rcu1C2.purge(); rcu2C1.purge(); rcu2C2.purge(); outConv2.purge()
+            preparer.release(proj1, owned: proj1Owned); preparer.release(r1Conv, owned: r1ConvOwned); MetalRuntime.purgeBufferIfStandalone(r1Bias)
+            preparer.release(l2Conv, owned: l2ConvOwned); preparer.release(rcu1C1, owned: rcu1C1Owned); preparer.release(rcu1C2, owned: rcu1C2Owned); preparer.release(rcu2C1, owned: rcu2C1Owned); preparer.release(rcu2C2, owned: rcu2C2Owned); preparer.release(outConv2, owned: outConv2Owned)
         }
 
         let path2At128 = try runtime.makeTextureImage(width: 128, height: 128, channels: 256)
@@ -426,31 +442,36 @@ final class DPTDecoder {
 
     // MARK: - Stage 2+3 Fused: 16-Strip Fine + 4x Sub-Strip Tail (Zero path1Buf, <= 33 MiB heap!)
 
-    private func runFusedFineAndTail(
+    /// The fused tail computes all three candidate heads; the
+    /// single-mask entry point picks `candidates[selected]`.
+    /// Single-mask entry points keep `runMaskBytes`.
+
+    private func runFusedFineAndTailImpl(
         feature0: DINOv3Encoder.Feature,
-        path2At128: MPSImage
-    ) throws -> Data {
+        path2At128: MPSImage,
+        headOverride: Int? = nil
+    ) throws -> ([Data], Int) {
         let (h64, finePlans) = Self.makeFineStripPlans(stripCount: 16)
         let h128 = h64 * 2
         let h256 = h64 * 4
         let subCount = 8
 
-        let proj0 = try preparer.makeConv(weightName: "seg_head.projects.0.weight", biasName: "seg_head.projects.0.bias")
-        let resize0 = try preparer.makeResizePixelShuffleConv(weightName: "seg_head.resize_layers.0.weight", stride: 4)
+        let (proj0, proj0Owned) = try preparer.makeConv(weightName: "seg_head.projects.0.weight", biasName: "seg_head.projects.0.bias")
+        let (resize0, resize0Owned) = try preparer.makeResizePixelShuffleConv(weightName: "seg_head.resize_layers.0.weight", stride: 4)
         let resize0Bias = try preparer.makeFloatBuffer(name: "seg_head.resize_layers.0.bias", expected: 256)
-        let layer1Rn = try preparer.makeConv(weightName: "seg_head.scratch.layer1_rn.weight", biasName: nil)
-        let rcu1C1 = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet1.resConfUnit1.conv1", applyRelu: true)
-        let rcu1C2 = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet1.resConfUnit1.conv2", applyRelu: false)
-        let rcu2C1 = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet1.resConfUnit2.conv1", applyRelu: true)
-        let rcu2C2 = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet1.resConfUnit2.conv2", applyRelu: false)
-        let outConv1 = try preparer.makeConv(weightName: "seg_head.scratch.refinenet1.out_conv.weight", biasName: "seg_head.scratch.refinenet1.out_conv.bias")
+        let (layer1Rn, layer1RnOwned) = try preparer.makeConv(weightName: "seg_head.scratch.layer1_rn.weight", biasName: nil)
+        let (rcu1C1, rcu1C1Owned) = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet1.resConfUnit1.conv1", applyRelu: true)
+        let (rcu1C2, rcu1C2Owned) = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet1.resConfUnit1.conv2", applyRelu: false)
+        let (rcu2C1, rcu2C1Owned) = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet1.resConfUnit2.conv1", applyRelu: true)
+        let (rcu2C2, rcu2C2Owned) = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet1.resConfUnit2.conv2", applyRelu: false)
+        let (outConv1, outConv1Owned) = try preparer.makeConv(weightName: "seg_head.scratch.refinenet1.out_conv.weight", biasName: "seg_head.scratch.refinenet1.out_conv.bias")
 
-        let tailConv1 = try preparer.makeConv(weightName: "seg_head.mask_head.output_conv1.weight", biasName: "seg_head.mask_head.output_conv1.bias")
-        let tailUp0 = try preparer.makeUpsample3x3Conv(weightName: "seg_head.mask_head.upsample_2x.0.weight")
+        let (tailConv1, tailConv1Owned) = try preparer.makeConv(weightName: "seg_head.mask_head.output_conv1.weight", biasName: "seg_head.mask_head.output_conv1.bias")
+        let (tailUp0, tailUp0Owned) = try preparer.makeUpsample3x3Conv(weightName: "seg_head.mask_head.upsample_2x.0.weight")
         let tailUp0Bias = try preparer.makeFloatBuffer(name: "seg_head.mask_head.upsample_2x.0.bias", expected: 64)
-        let tailUp2 = try preparer.makeConv(weightName: "seg_head.mask_head.upsample_2x.2.weight", biasName: "seg_head.mask_head.upsample_2x.2.bias", applyRelu: true)
+        let (tailUp2, tailUp2Owned) = try preparer.makeConv(weightName: "seg_head.mask_head.upsample_2x.2.weight", biasName: "seg_head.mask_head.upsample_2x.2.bias", applyRelu: true)
 
-        var head0Convs: [DPTWeightPreparer.PreparedConv] = []
+        var head0Convs: [(conv: DPTWeightPreparer.PreparedConv, owned: Bool)] = []
         var head2Weights: [[Float]] = []
         var head2Biases: [Float] = []
         for h in 0..<BEN3ModelSpec.candidateMaskCount {
@@ -464,10 +485,10 @@ final class DPTDecoder {
         }
 
         defer {
-            proj0.purge(); resize0.purge(); MetalRuntime.purgeBufferIfStandalone(resize0Bias)
-            layer1Rn.purge(); rcu1C1.purge(); rcu1C2.purge(); rcu2C1.purge(); rcu2C2.purge(); outConv1.purge()
-            tailConv1.purge(); tailUp0.purge(); MetalRuntime.purgeBufferIfStandalone(tailUp0Bias); tailUp2.purge()
-            for hc in head0Convs { hc.purge() }
+            preparer.release(proj0, owned: proj0Owned); preparer.release(resize0, owned: resize0Owned); MetalRuntime.purgeBufferIfStandalone(resize0Bias)
+            preparer.release(layer1Rn, owned: layer1RnOwned); preparer.release(rcu1C1, owned: rcu1C1Owned); preparer.release(rcu1C2, owned: rcu1C2Owned); preparer.release(rcu2C1, owned: rcu2C1Owned); preparer.release(rcu2C2, owned: rcu2C2Owned); preparer.release(outConv1, owned: outConv1Owned)
+            preparer.release(tailConv1, owned: tailConv1Owned); preparer.release(tailUp0, owned: tailUp0Owned); MetalRuntime.purgeBufferIfStandalone(tailUp0Bias); preparer.release(tailUp2, owned: tailUp2Owned)
+            for hc in head0Convs { preparer.release(hc.conv, owned: hc.owned) }
         }
 
         let sumBuf = try runtime.makeSharedBuffer(byteLength: 256 * MemoryLayout<Float>.size)
@@ -582,7 +603,7 @@ final class DPTDecoder {
                     try executeSync { cb in
                         try self.encodeConv(cb: cb, conv: tailUp2, src: tPs, dst: tU2)
                         for h in 0..<BEN3ModelSpec.candidateMaskCount {
-                            try self.encodeConv(cb: cb, conv: head0Convs[h], src: tU2, dst: tH0)
+                            try self.encodeConv(cb: cb, conv: head0Convs[h].conv, src: tU2, dst: tH0)
                             try self.encodeHead1x1SigmoidU8(
                                 cb: cb,
                                 src: tH0,
@@ -614,9 +635,21 @@ final class DPTDecoder {
 
         let invArea = 1.0 / Double(256 * 256)
         let pooled = accumSum.map { Float($0 * invArea) }
-        let selectedHeadIndex = try runClassifierHeadCPU(pooled: pooled)
-        return candidateMasks[selectedHeadIndex]
+        // A fixed head override skips the classifier entirely; validate it
+        // here too so an out-of-range index fails cleanly instead of trapping.
+        let selectedHeadIndex: Int
+        if let headOverride {
+            guard (0..<BEN3ModelSpec.candidateMaskCount).contains(headOverride) else {
+                throw DecoderError.invalidHeadOverride(headOverride)
+            }
+            selectedHeadIndex = headOverride
+        } else {
+            selectedHeadIndex = try runClassifierHeadCPU(pooled: pooled)
+        }
+        return (candidateMasks, selectedHeadIndex)
     }
+
+
 
     // MARK: - Residual Conv Unit & Classifier Head
 
@@ -627,12 +660,12 @@ final class DPTDecoder {
         let out = try runtime.makeTextureImage(width: input.width, height: input.height, channels: input.featureChannels)
         try autoreleasepool {
             let tA = try runtime.makeTextureImage(width: input.width, height: input.height, channels: input.featureChannels)
-            let c1 = try preparer.makeFoldedConv(prefix: "\(prefix).conv1", applyRelu: true)
-            let c2 = try preparer.makeFoldedConv(prefix: "\(prefix).conv2", applyRelu: false)
+            let (c1, c1Owned) = try preparer.makeFoldedConv(prefix: "\(prefix).conv1", applyRelu: true)
+            let (c2, c2Owned) = try preparer.makeFoldedConv(prefix: "\(prefix).conv2", applyRelu: false)
             defer {
                 MetalRuntime.purgeTextureIfStandalone(tA.texture)
-                c1.purge()
-                c2.purge()
+                preparer.release(c1, owned: c1Owned)
+                preparer.release(c2, owned: c2Owned)
             }
             try executeSync { cb in
                 try self.encodeTexRelu(cb: cb, src: input, dst: tA)

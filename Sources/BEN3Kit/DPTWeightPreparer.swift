@@ -21,10 +21,17 @@ final class DPTWeightPreparer {
         /// Non-nil for exact FP32 (`OIHW` `[cout, cin*k*k]` + optional FP32 bias).
         let fp32Weight: MTLBuffer?
         let fp32Bias: MTLBuffer?
+        /// Non-nil for FP16/mixed: the persistent MTLBuffer holding the
+        /// converted OHWI weights. The MPSCNNConvolution data source
+        /// reads through this pointer at dispatch time, so the buffer
+        /// must outlive the PreparedConv — retaining it here is what
+        /// makes cached convs safe to reuse across frames.
+        let fp16Weight: MTLBuffer?
 
         func purge() {
             if let w = fp32Weight { MetalRuntime.purgeBufferIfStandalone(w) }
             if let b = fp32Bias { MetalRuntime.purgeBufferIfStandalone(b) }
+            if let w = fp16Weight { MetalRuntime.purgeBufferIfStandalone(w) }
         }
     }
 
@@ -72,14 +79,77 @@ final class DPTWeightPreparer {
     private let runtime: MetalRuntime
     private let weights: BEN3WeightStore
 
-    init(runtime: MetalRuntime, weights: BEN3WeightStore) {
+    let cacheEnabled: Bool
+    init(runtime: MetalRuntime, weights: BEN3WeightStore, cacheEnabled: Bool = true) {
         self.runtime = runtime
         self.weights = weights
+        self.cacheEnabled = cacheEnabled
+    }
+    // MARK: - Prepared-conv cache (built once per engine, reused
+    // across frames). The expensive work — checkpoint reads,
+    // BatchNorm folding, and FP32->FP16 OIHW->OHWI transposes —
+    // depends only on (function, arguments, weights), never on a
+    // frame. Cached entries are immutable after construction; the
+    // lock only guards insertion/lookup. `cacheEnabled == false`
+    // builds fresh on every call (bounded memory, slower); the
+    // opt-out is per preparer, never a global.
+    private var convCache: [String: PreparedConv] = [:]
+    private let cacheLock = NSLock()
+
+    /// Drop every cached PreparedConv (releasing its retained
+    /// weight buffers) and rebuild on next use. Numeric
+    /// behavior is unchanged: cached entries are pure functions
+    /// of (arguments, weights), never of a frame.
+    func purgeCache() {
+        cacheLock.lock(); defer { cacheLock.unlock() }
+        for conv in convCache.values { conv.purge() }
+        convCache.removeAll()
+    }
+    /// Lookup/insert for one prepared conv. Disabled caches
+    /// rebuild on every call instead. The returned `owned`
+    /// flag is true only when the caller got a fresh, uncached
+    /// build: cached entries are shared across frames and their
+    /// weight buffers must outlive every frame (the data source
+    /// reads them at dispatch time), so per-frame callers must
+    /// never purge them. `release(conv, owned:)` is the single
+    /// place that rule is enforced: uncached builds are purged
+    /// immediately, cached entries only by `purgeCache()`.
+    private func cachedConv(_ key: String, build: () throws -> PreparedConv) throws -> (conv: PreparedConv, owned: Bool) {
+        guard cacheEnabled else { return (try build(), true) }
+        cacheLock.lock()
+        if let hit = convCache[key] { cacheLock.unlock(); return (hit, false) }
+        cacheLock.unlock()
+        let built = try build()
+        cacheLock.lock()
+        if let existing = convCache[key] {
+            cacheLock.unlock()
+            // Lost the insert race: the duplicate is never used and
+            // no caller owns it, so purge it here at the owner.
+            built.purge()
+            return (existing, false)
+        }
+        convCache[key] = built
+        cacheLock.unlock()
+        return (built, false)
     }
 
-    // MARK: - Conv Builders (Direct, Folded BN, and Remapped ConvTranspose)
-
+    func release(_ conv: PreparedConv, owned: Bool) {
+        if owned { conv.purge() }
+    }
     func makeConv(
+        weightName: String,
+        biasName: String?,
+        outChannelRange: Range<Int>? = nil,
+        stride: Int = 1,
+        pad: Int? = nil,
+        applyRelu: Bool = false
+    ) throws -> (conv: PreparedConv, owned: Bool) {
+        return try cachedConv("conv|\(weightName)|\(biasName ?? "")|\(outChannelRange?.lowerBound ?? -1)-\(outChannelRange?.upperBound ?? -1)|\(stride)|\(pad ?? -1)|\(applyRelu)") {
+            return try buildConv(weightName: weightName, biasName: biasName, outChannelRange: outChannelRange, stride: stride, pad: pad, applyRelu: applyRelu)
+        }
+    }
+
+    private func buildConv(
         weightName: String,
         biasName: String?,
         outChannelRange: Range<Int>? = nil,
@@ -137,7 +207,19 @@ final class DPTWeightPreparer {
         }
     }
 
+
+
+
     func makeFoldedConv(
+        prefix: String,
+        applyRelu: Bool = false
+    ) throws -> (conv: PreparedConv, owned: Bool) {
+        return try cachedConv("folded|\(prefix)|\(applyRelu)") {
+            return try buildFoldedConv(prefix: prefix, applyRelu: applyRelu)
+        }
+    }
+
+    private func buildFoldedConv(
         prefix: String,
         applyRelu: Bool = false
     ) throws -> PreparedConv {
@@ -208,6 +290,15 @@ final class DPTWeightPreparer {
     func makeResizePixelShuffleConv(
         weightName: String,
         stride s: Int
+    ) throws -> (conv: PreparedConv, owned: Bool) {
+        return try cachedConv("resize|\(weightName)|\(s)") {
+            return try buildResizePixelShuffleConv(weightName: weightName, stride: s)
+        }
+    }
+
+    private func buildResizePixelShuffleConv(
+        weightName: String,
+        stride s: Int
     ) throws -> PreparedConv {
         switch weights.backing {
         case .packed(let pack):
@@ -258,7 +349,13 @@ final class DPTWeightPreparer {
         }
     }
 
-    func makeUpsample3x3Conv(weightName: String) throws -> PreparedConv {
+    func makeUpsample3x3Conv(weightName: String) throws -> (conv: PreparedConv, owned: Bool) {
+        return try cachedConv("upsample|\(weightName)") {
+            return try buildUpsample3x3Conv(weightName: weightName)
+        }
+    }
+
+    private func buildUpsample3x3Conv(weightName: String) throws -> PreparedConv {
         switch weights.backing {
         case .packed(let pack):
             return try makePackedConv(
@@ -302,6 +399,9 @@ final class DPTWeightPreparer {
             }
         }
     }
+
+
+
 
     func readFloatVector(name: String, expected: Int) throws -> [Float] {
         try weights.readFloatVector(named: name, expected: expected)
@@ -359,7 +459,7 @@ final class DPTWeightPreparer {
                 throw DPTDecoder.DecoderError.invalidTensorShape(weightName)
             }
             let ohwiHalf = UnsafeMutableRawPointer(mutating: base).assumingMemoryBound(to: BEN3Half.Storage.self)
-            return buildMPSHalfConv(
+            return try buildMPSHalfConv(
                 ohwiHalf: ohwiHalf,
                 bias: biasFloats,
                 cout: cout,
@@ -389,7 +489,7 @@ final class DPTWeightPreparer {
                     innerCount: perOut,
                     dstFloat16: ohwiHalf
                 )
-                return buildMPSHalfConv(
+                return try buildMPSHalfConv(
                     ohwiHalf: ohwiHalf,
                     bias: biasFloats,
                     cout: cout,
@@ -431,13 +531,18 @@ final class DPTWeightPreparer {
             }
             return PreparedConv(
                 cout: cout, cin: cin, kernelSize: k, stride: stride, pad: pad, applyRelu: applyRelu,
-                mpsConv: nil, fp32Weight: wBuf, fp32Bias: bBuf
+                mpsConv: nil, fp32Weight: wBuf, fp32Bias: bBuf, fp16Weight: nil
             )
         }
 
         // FP16 and mixed modes use Apple MPSCNNConvolution (OHWI Float16 weights + Float32 bias).
-        return try MetalRuntime.withTransientPageBuffer(count: totalCount) { (ohwiHalf: UnsafeMutablePointer<BEN3Half.Storage>) in
-            if k == 1 {
+        // Persistent MTLBuffer: cached PreparedConvs are reused
+        // across frames, so the converted OHWI weights must outlive
+        // this function (the old transient page buffer was unmapped
+        // on return, leaving the data source dangling).
+        let wBuf = try runtime.makeSharedBuffer(byteLength: totalCount * MemoryLayout<BEN3Half.Storage>.stride)
+        let ohwiHalf = wBuf.contents().assumingMemoryBound(to: BEN3Half.Storage.self)
+        if k == 1 {
                 try MetalRuntime.convertFloat32ToFloat16(source: oihwFloat32, destination: ohwiHalf, count: totalCount)
             } else {
                 Self.transposeOIHWToOHWIFloat16(
@@ -448,17 +553,16 @@ final class DPTWeightPreparer {
                     kernelArea: k * k
                 )
             }
-            return buildMPSHalfConv(
-                ohwiHalf: ohwiHalf,
-                bias: bias,
-                cout: cout,
-                cin: cin,
-                kernelSize: k,
-                stride: stride,
-                pad: pad,
-                applyRelu: applyRelu
-            )
-        }
+        return try buildMPSHalfConv(
+            ohwiHalf: wBuf.contents().assumingMemoryBound(to: BEN3Half.Storage.self),
+            bias: bias,
+            cout: cout,
+            cin: cin,
+            kernelSize: k,
+            stride: stride,
+            pad: pad,
+            applyRelu: applyRelu,
+            weightBuffer: wBuf)
     }
 
     private func buildMPSHalfConv(
@@ -469,31 +573,33 @@ final class DPTWeightPreparer {
         kernelSize k: Int,
         stride: Int,
         pad: Int,
-        applyRelu: Bool
-    ) -> PreparedConv {
-        let conv: MPSCNNConvolution
-        if var biasCopy = bias {
-            conv = biasCopy.withUnsafeMutableBufferPointer { bBuf -> MPSCNNConvolution in
-                let ds = HalfConvDataSource(
-                    cin: cin, cout: cout, kernelSize: k, stride: stride, applyRelu: applyRelu,
-                    weightsPtr: ohwiHalf, biasPtr: bBuf.baseAddress
-                )
-                return MPSCNNConvolution(device: runtime.device, weights: ds)
+        applyRelu: Bool,
+        weightBuffer: MTLBuffer? = nil
+    ) throws -> PreparedConv {
+        // Bias must live in a persistent MTLBuffer: the data source
+        // reads biasPtr at dispatch time, and a Swift Array's buffer
+        // is freed when the closure that captured it returns.
+        var biasBuf: MTLBuffer?
+        var biasPtr: UnsafeMutablePointer<Float>?
+        if let bias, !bias.isEmpty {
+            let buf = try runtime.makeSharedBuffer(byteLength: bias.count * MemoryLayout<Float>.size)
+            bias.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                memcpy(buf.contents(), base, raw.count)
             }
-        } else {
-            let ds = HalfConvDataSource(
-                cin: cin, cout: cout, kernelSize: k, stride: stride, applyRelu: applyRelu,
-                weightsPtr: ohwiHalf, biasPtr: nil
-            )
-            conv = MPSCNNConvolution(device: runtime.device, weights: ds)
+            biasBuf = buf
+            biasPtr = buf.contents().assumingMemoryBound(to: Float.self)
         }
+        let ds = HalfConvDataSource(
+            cin: cin, cout: cout, kernelSize: k, stride: stride, applyRelu: applyRelu,
+            weightsPtr: ohwiHalf, biasPtr: biasPtr)
+        let conv = MPSCNNConvolution(device: runtime.device, weights: ds)
         conv.edgeMode = .zero
         conv.offset = MPSOffset(x: 0, y: 0, z: 0)
         conv.accumulatorPrecisionOption = .float
         return PreparedConv(
             cout: cout, cin: cin, kernelSize: k, stride: stride, pad: pad, applyRelu: applyRelu,
-            mpsConv: conv, fp32Weight: nil, fp32Bias: nil
-        )
+            mpsConv: conv, fp32Weight: nil, fp32Bias: biasBuf, fp16Weight: weightBuffer)
     }
 
     // MARK: - Pure Mathematical Transforms (Unit-Testable)
