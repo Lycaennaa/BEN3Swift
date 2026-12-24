@@ -265,7 +265,7 @@ let mask1024: Data = try engine.predictMask(imagePath: "/path/to/photo.jpg")
 
 **Public `BEN3Kit` Types**
 
-- `BEN3Engine`: Warm Metal inference engine (`init(checkpointURL:precision:)`, `init(precision:autoDownload:autoDownloadFormat:progressHandler:)`, `modelFormatDescription`, `packFormat`, `predictMask(imagePath:frameIndex:)`, `process(inputPath:outputPath:mode:)`, `processBatch(pairs:mode:)`, `purgeTransientCaches()`, `processOneShot(...)`, `inspectCheckpoint(url:)`, `verifyCheckpointWeights(url:)`, `encodeFeatureShapes(...)`, `defaultMetalDeviceName()`).
+- `BEN3Engine`: Warm Metal inference engine (`init(checkpointURL:precision:convCacheEnabled:)`, `init(precision:autoDownload:autoDownloadFormat:progressHandler:)`, `modelFormatDescription`, `packFormat`, `predictMask(imagePath:frameIndex:)`, `process(inputPath:outputPath:mode:)`, `processBatch(pairs:mode:)`, `purgeTransientCaches()` (releases scratch heaps and the decoder prepared-conv cache), `processOneShot(...)`, `inspectCheckpoint(url:)`, `verifyCheckpointWeights(url:)`, `encodeFeatureShapes(...)`, `defaultMetalDeviceName()`).
 - `BEN3ModelStore`: Model discovery, streaming SHA-256 downloader, and `.ben3` repacker (`defaultModelURL`, `expectedSHA256`, `expectedByteCount`, `defaultModelFileURL(for:)`, `defaultPackedModelFileURL`, `findExistingModelURL(...)`, `resolveModelURL(...)`, `downloadPreparedModel(...)`, `repackModel(...)`, `downloadModel(...)`, `sha256Hex(ofFileAt:)`).
 - `BEN3PackFormat` (`.fp16`, `.int8`), `BEN3ModelFormat` (`.fp16`, `.int8`, `.pth`), `BEN3RepackResult`.
 - `BEN3Precision`: `.fp16`, `.fp32`, `.mixed`.
@@ -277,6 +277,83 @@ let mask1024: Data = try engine.predictMask(imagePath: "/path/to/photo.jpg")
 - `MaskPNGWriter`, `MaskGIFWriter`, `StreamingAPNGWriter`, `StreamingColorGIFWriter`, `StreamingMOVWriter`.
 
 ---
+
+## Direct RGBA frame API (no files)
+`BEN3Engine.processFrames(_:mode:tightHead:headOverride:temporalConsistency:backgroundCleanup:guidance:emit:)` and the single-frame `processFrame(_:mode:tightHead:headOverride:guidance:)` accept caller-supplied `BEN3RGBAFrame`s (row-major RGBA8, straight alpha, durations in seconds) and emit `BEN3CompositedFrame`s through a callback. No file I/O, no intermediate APNG/GIF, and neither package depends on the other — feed the emitted frames to `APNGCrushKit`'s `APNGEncoder.encode(frames:width:height:alphaLayout:options:)` (durations × 100 → centiseconds) for stickers.
+
+### Foreground guidance
+
+`BEN3Guidance` carries normalized foreground/background points and/or a rough region, in source-frame pixel space (`x`/`y` in `0...1`, top-left origin, before any 1024² letterbox). Guidance only re-scores the three candidate heads the model already produces — it never paints, crops, multiplies alpha, or conditions the model. `headOverride`/`tightHead` still wins; with no guidance the classifier's choice is byte-identical. Per-frame guidance is not yet exposed: one `BEN3Guidance` applies to every frame of a `processFrames` call.
+
+### Interactive mask refinement
+
+`BEN3MaskRefinementEditor` refines cutouts after inference — no
+re-run, no model load. Run `processFrames` once with
+`.cutout(background: nil, ...)` and hand the sources plus the
+emitted frames to the editor. The host owns cropping, UI, and
+gestures; the editor only knows normalized stroke points
+(top-left origin, `y` down, in source-frame pixel space).
+Erase and restore strokes use a round brush (`radius` is a
+fraction of the frame's shorter side, so it stays round on
+non-square frames; `hardness` feathers the edge). Restore takes
+RGB from the original source pixels, bounded by the source
+alpha, and never touches dimensions or durations. `previewStroke`
+edits a copy for low-latency dragging; `applyStroke` commits.
+Commits and undo are incremental (only the frames a stroke
+touches are rewritten) and byte-identical to replaying the
+whole stroke log. `applyStroke(_:toFrames:)` applies one
+stroke in fixed source coordinates to a whole frame range as
+a single undo operation — the right tool for stationary
+background leaks, distinct from tracked propagation.
+Propagation is opt-in and short-range: each neighbour is matched
+to the previous frame by a 5×5 patch offset, must be
+confident *and* unambiguous, and the chain stops on a cut or
+occlusion; propagated strokes never override manual edits.
+
+```swift
+import BEN3Kit
+import APNGCrushKit
+
+let engine = try BEN3Engine(checkpointURL: modelURL, precision: .fp16)
+var cutouts: [BEN3CompositedFrame] = []
+try engine.processFrames(sources, mode: .cutout(background: nil, decontaminate: true)) {
+    cutouts.append($0)
+}
+let editor = try BEN3MaskRefinementEditor(sources: sources, initialFrames: cutouts)
+
+// Build a stroke from gesture points. Coordinates are
+// normalized (0...1, top-left origin, y down) in source-frame
+// pixel space; radius is a fraction of the shorter side.
+// Convert view-space points to normalized here, then feed
+// the accumulated polyline as one stroke per gesture.
+func stroke(points: [BEN3GuidedPoint], mode: BEN3BrushMode,
+            radius: Double = 0.04, hardness: Double = 0.75) -> BEN3BrushStroke {
+    BEN3BrushStroke(points: points,
+                    settings: BEN3BrushSettings(mode: mode, radius: radius, hardness: hardness))
+}
+
+// Live preview while dragging (does not commit).
+let preview = try editor.previewStroke(stroke, onFrame: currentFrame)
+// Commit on release, with opt-in propagation to neighbours.
+_ = try editor.applyStroke(stroke, onFrame: currentFrame,
+                           propagation: .init(enabled: true, maxFrames: 3))
+// Stationary leak: same stroke on every frame, one undo op.
+_ = try editor.applyStroke(stroke, toFrames: 0...(sources.count - 1))
+// Undo drops the most recent operation (propagation included).
+_ = editor.undo()
+
+// Export the *current* edited frames through APNGCrushKit
+// (durations × 100 → centiseconds).
+let edited = editor.frames()
+let frames = edited.map {
+    RGBAFrame(pixels: [UInt8]($0.pixels),
+              delayCentis: max(1, Int(($0.duration * 100).rounded())))
+}
+let result = try APNGEncoder.encode(
+    frames: frames, width: edited[0].width, height: edited[0].height,
+    options: APNGEncodeOptions(quality: .sticker))
+try result.data.write(to: exportURL)
+```
 
 ## Architecture Summary
 
