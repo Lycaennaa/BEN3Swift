@@ -66,162 +66,239 @@ enum BackgroundContamination {
             return mask
         }
         let t = policy.foregroundThreshold
+        let n = width * height
         var out = mask
-        // Fringe suppression: where the heads disagree on foreground,
-        // cap the mask at the tightest head — but only for evidence-
-        // backed pixels: persistent in the neighbour (its tightest
-        // head agrees the pixel is foreground) and source-static.
-        // Attached contamination (a bright patch touching the subject)
-        // is caught here even when it is one connected component;
-        // moving subjects fail the static gate.
-        if let neighborMask, neighborMask.count == mask.count, let neighborSource,
-           neighborSource.count >= width * height * 4 {
-            mask.withUnsafeBytes { maskRaw in
-                neighborMask.withUnsafeBytes { nmRaw in
-                    source.withUnsafeBytes { srcRaw in
-                        neighborSource.withUnsafeBytes { nsRaw in
-                            guard let m = maskRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                                  let nm = nmRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                                  let s = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                                  let ns = nsRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                            for i in 0..<mask.count {
-                                guard m[i] > t, nm[i] > t,
-                                      disagrees(candidates, at: i, threshold: t),
-                                      isStatic(source: s, neighbor: ns, at: i, threshold: policy.motionThreshold) else { continue }
-                                // Never erode a pixel whose source changed against BOTH
-                                // neighbours: rapid foreground movement is genuine
-                                // motion, not a persistent static fringe.
-                                if let prevSource, prevSource.count >= width * height * 4,
-                                   !isStaticData(source: source, neighbor: prevSource, at: i, threshold: policy.motionThreshold) {
+        // Bind every input to a raw pointer once; the `Data` values stay
+        // alive in this scope for the whole call, so the pointers are
+        // stable. All hot loops below (and the helpers they call) work
+        // on these pointers instead of re-subscripting `Data`.
+        var maskPtr: UnsafePointer<UInt8>?
+        mask.withUnsafeBytes { maskPtr = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
+        var sourcePtr: UnsafePointer<UInt8>?
+        source.withUnsafeBytes { sourcePtr = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
+        var neighborMaskPtr: UnsafePointer<UInt8>?
+        if let neighborMask, neighborMask.count == n {
+            neighborMask.withUnsafeBytes { neighborMaskPtr = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
+        }
+        var neighborSourcePtr: UnsafePointer<UInt8>?
+        if let neighborSource, neighborSource.count >= n * 4 {
+            neighborSource.withUnsafeBytes { neighborSourcePtr = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
+        }
+        // Bound whenever present (matching the original helpers, which
+        // checked presence only); validity flags gate actual use.
+        var prevMaskPtr: UnsafePointer<UInt8>?
+        if let prevMask {
+            prevMask.withUnsafeBytes { prevMaskPtr = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
+        }
+        var prevSourcePtr: UnsafePointer<UInt8>?
+        if let prevSource {
+            prevSource.withUnsafeBytes { prevSourcePtr = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
+        }
+        let prevSourceValid = prevSource.map { $0.count >= n * 4 } ?? false
+        var candidatePtrs: [UnsafePointer<UInt8>] = []
+        candidatePtrs.reserveCapacity(candidates.count)
+        for c in candidates {
+            var p: UnsafePointer<UInt8>?
+            c.withUnsafeBytes { p = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
+            guard let p else { return mask }
+            candidatePtrs.append(p)
+        }
+        out.withUnsafeMutableBytes { outRaw in
+            guard let outPtr = outRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                  let maskPtr, let sourcePtr else { return }
+            // Fringe suppression: where the heads disagree on foreground,
+            // cap the mask at the tightest head — but only for evidence-
+            // backed pixels: persistent in the neighbour (its tightest
+            // head agrees the pixel is foreground) and source-static.
+            // Attached contamination (a bright patch touching the subject)
+            // is caught here even when it is one connected component;
+            // moving subjects fail the static gate.
+            if let neighborMaskPtr, let neighborSourcePtr {
+                for i in 0..<n where maskPtr[i] > t && neighborMaskPtr[i] > t
+                    && disagrees(candidatePtrs, at: i, threshold: t)
+                    && isStatic(source: sourcePtr, neighbor: neighborSourcePtr, at: i,
+                                threshold: policy.motionThreshold) {
+                    // Never erode a pixel whose source changed against BOTH
+                    // neighbours: rapid foreground movement is genuine
+                    // motion, not a persistent static fringe.
+                    if prevSourceValid, let prevSourcePtr,
+                       !isStatic(source: sourcePtr, neighbor: prevSourcePtr, at: i,
+                                 threshold: policy.motionThreshold) {
+                        continue
+                    }
+                    outPtr[i] = minOfCandidates(candidatePtrs, at: i)
+                }
+            }
+            // Component pass: detached, border-touching, persistent and
+            // static components are background patches, not subjects.
+            var condemned: [UInt8] = [UInt8](repeating: 0, count: n)
+            if let neighborMaskPtr, let neighborSourcePtr {
+                suppressDetachedComponents(out: outPtr, mask: maskPtr, candidates: candidatePtrs,
+                                           neighborMask: neighborMaskPtr, neighborSource: neighborSourcePtr,
+                                           source: sourcePtr, prevMask: prevMaskPtr,
+                                           prevSource: prevSourcePtr, prevSourceValid: prevSourceValid,
+                                           width: width, height: height, policy: policy,
+                                           lowThreshold: 127, condemned: &condemned)
+            }
+            // Second pass at a low threshold catches the model's
+            // low-alpha halo around a patch whose opaque core was
+            // already removed by the first pass.
+            if let neighborMaskPtr, let neighborSourcePtr {
+                suppressDetachedComponents(out: outPtr, mask: outPtr, candidates: candidatePtrs,
+                                           neighborMask: neighborMaskPtr, neighborSource: neighborSourcePtr,
+                                           source: sourcePtr, prevMask: prevMaskPtr,
+                                           prevSource: prevSourcePtr, prevSourceValid: prevSourceValid,
+                                           width: width, height: height, policy: policy,
+                                           lowThreshold: 32, condemned: &condemned)
+            }
+            // Condemned-anchored fringe: low-alpha pixels adjacent to a
+            // condemned component are its halo, not a subject. Only
+            // static, persistent pixels within two pixels of a condemned
+            // pixel are lowered, and only down to the tightest head.
+            if let neighborMaskPtr, let neighborSourcePtr, condemned.contains(1) {
+                // Ring 1: directly adjacent to a condemned pixel (its
+                // outline). Ring 2: one step further (faint halo).
+                var ring1 = [UInt8](repeating: 0, count: n)
+                ring1.withUnsafeMutableBufferPointer { r1 in
+                    for y in 0..<height {
+                        let row = y * width
+                        for x in 0..<width {
+                            let i = row + x
+                            guard r1[i] == 0 || condemned[i] != 0 else { continue }
+                            guard condemned[i] != 0 else { continue }
+                            if x > 0 { r1[i - 1] = 1 }
+                            if x < width - 1 { r1[i + 1] = 1 }
+                            if y > 0 { r1[i - width] = 1 }
+                            if y < height - 1 { r1[i + width] = 1 }
+                        }
+                    }
+                }
+                var near = ring1
+                near.withUnsafeMutableBufferPointer { nr in
+                    for y in 0..<height {
+                        let row = y * width
+                        for x in 0..<width {
+                            let i = row + x
+                            guard ring1[i] != 0 else { continue }
+                            if x > 0 { nr[i - 1] = 1 }
+                            if x < width - 1 { nr[i + 1] = 1 }
+                            if y > 0 { nr[i - width] = 1 }
+                            if y < height - 1 { nr[i + width] = 1 }
+                        }
+                    }
+                }
+                ring1.withUnsafeBufferPointer { r1 in
+                    near.withUnsafeBufferPointer { nr in
+                        for y in 0..<height {
+                            let row = y * width
+                            for x in 0..<width {
+                                let i = row + x
+                                guard nr[i] != 0, condemned[i] == 0, outPtr[i] > 1 else { continue }
+                                // Ring 1 is the outline of a condemned patch: zero it
+                                // when static against BOTH neighbours (the background
+                                // is frozen) and persistent in either. Ring 2 is
+                                // capped at the tightest head only, since it may be
+                                // legitimate subject detail.
+                                let persistent = neighborMaskPtr[i] > 1
+                                    || (prevMask?.count == n && prevMaskPtr.map { $0[i] > 1 } ?? false)
+                                if r1[i] != 0,
+                                   prevSourceValid, let prevSourcePtr,
+                                   isStatic(source: sourcePtr, neighbor: neighborSourcePtr, at: i,
+                                            threshold: policy.motionThreshold),
+                                   isStatic(source: sourcePtr, neighbor: prevSourcePtr, at: i,
+                                            threshold: policy.motionThreshold),
+                                   persistent {
+                                    outPtr[i] = 0
                                     continue
                                 }
-                                out[i] = minOfCandidatesData(candidates, at: i)
-                            }
+                                // Persistent in EITHER neighbour: the outline flickers
+                                // on alternate frames, so requiring the successor
+                                // alone misses it. Static against whichever neighbour
+                                // has it, and never against both (moving foreground).
+                                guard persistent else { continue }
+                                let staticAgainstSuccessor = isStatic(
+                                    source: sourcePtr, neighbor: neighborSourcePtr, at: i,
+                                    threshold: policy.motionThreshold)
+                                let staticAgainstPredecessor = !prevSourceValid
+                                    || (prevSourcePtr.map {
+                                        isStatic(source: sourcePtr, neighbor: $0, at: i,
+                                                 threshold: policy.motionThreshold)
+                                    } ?? true)
+                                guard staticAgainstSuccessor || staticAgainstPredecessor,
+                                      !(prevSourceValid
+                                        && !staticAgainstSuccessor && !staticAgainstPredecessor) else { continue }
+                                outPtr[i] = min(outPtr[i], minOfCandidates(candidatePtrs, at: i))
                         }
                     }
                 }
             }
-        }
-        // Component pass: detached, border-touching, persistent and
-        // static components are background patches, not subjects.
-        var condemned: [Bool]? = [Bool](repeating: false, count: mask.count)
-        suppressDetachedComponents(out: &out, mask: mask, candidates: candidates,
-                                   neighborMask: neighborMask, neighborSource: neighborSource,
-                                   source: source, width: width, height: height, policy: policy,
-                                   prevMask: prevMask, prevSource: prevSource, lowThreshold: 127,
-                                   condemned: &condemned)
-        // Second pass at a low threshold catches the model's
-        // low-alpha halo around a patch whose opaque core was
-        // already removed by the first pass.
-        suppressDetachedComponents(out: &out, mask: out, candidates: candidates,
-                                   neighborMask: neighborMask, neighborSource: neighborSource,
-                                   source: source, width: width, height: height, policy: policy,
-                                   prevMask: prevMask, prevSource: prevSource, lowThreshold: 32,
-                                   condemned: &condemned)
-        // Condemned-anchored fringe: low-alpha pixels adjacent to a
-        // condemned component are its halo, not a subject. Only
-        // static, persistent pixels within two pixels of a condemned
-        // pixel are lowered, and only down to the tightest head.
-        if let neighborMask, neighborMask.count == mask.count, let neighborSource,
-           neighborSource.count >= width * height * 4, let condemned, condemned.contains(true) {
-            // Ring 1: directly adjacent to a condemned pixel (its
-            // outline). Ring 2: one step further (faint halo).
-            var ring1: [Bool] = [Bool](repeating: false, count: width * height)
-            for i in 0..<width * height where condemned[i] {
-                let x = i % width, y = i / width
-                if x > 0 { ring1[i - 1] = true }
-                if x < width - 1 { ring1[i + 1] = true }
-                if y > 0 { ring1[i - width] = true }
-                if y < height - 1 { ring1[i + width] = true }
             }
-            var near: [Bool] = ring1
-            for i in 0..<width * height where ring1[i] {
-                let x = i % width, y = i / width
-                if x > 0 { near[i - 1] = true }
-                if x < width - 1 { near[i + 1] = true }
-                if y > 0 { near[i - width] = true }
-                if y < height - 1 { near[i + width] = true }
+            // Seeded-core pass: static foreground beyond the gap from
+            // every moving opaque component is background that every
+            // head agreed on. Static subjects are safe: with no moving
+            // core the pass is skipped entirely.
+            if let neighborMaskPtr, let neighborSourcePtr {
+                suppressAttachedStaticPatches(out: outPtr, mask: maskPtr,
+                                              neighborMask: neighborMaskPtr,
+                                              neighborSource: neighborSourcePtr,
+                                              source: sourcePtr,
+                                              prevSource: prevSourcePtr,
+                                              prevSourceValid: prevSourceValid,
+                                              width: width, height: height, policy: policy)
             }
-            for i in 0..<mask.count where near[i] && !condemned[i] && out[i] > 1 {
-                // Ring 1 is the outline of a condemned patch: zero it
-                // when static against BOTH neighbours (the background
-                // is frozen) and persistent in either. Ring 2 is
-                // capped at the tightest head only, since it may be
-                // legitimate subject detail.
-                if ring1[i],
-                   prevSource != nil && prevSource!.count >= width * height * 4,
-                   isStaticData(source: source, neighbor: neighborSource, at: i, threshold: policy.motionThreshold),
-                   isStaticData(source: source, neighbor: prevSource!, at: i, threshold: policy.motionThreshold),
-                   neighborMask[i] > 1 || ((prevMask?.count == mask.count) ? prevMask![i] > 1 : false) {
-                    out[i] = 0
-                    continue
+            // Unsupported-foreground pass: a low-alpha pixel whose every
+            // path to opaque foreground runs through a long stretch of
+            // weak alpha is a detached halo outline, not subject edge.
+            // Static, persistent pixels only; moving foreground is safe.
+            if let neighborMaskPtr, let neighborSourcePtr, let prevSourcePtr, prevSourceValid {
+                suppressUnsupportedForeground(out: outPtr, neighborMask: neighborMaskPtr,
+                                              neighborSource: neighborSourcePtr, source: sourcePtr,
+                                              prevMask: prevMaskPtr, prevSource: prevSourcePtr,
+                                              width: width, height: height, policy: policy)
+            }
+            // One-frame glitch suppression: a foreground region that is
+            // absent from BOTH neighbours is a model flicker, not a
+            // subject. Moving subjects are present in at least one
+            // neighbour (they move, they do not teleport), and static
+            // subjects are present in both. Only removes pixels that
+            // are foreground here and background in both neighbours.
+            if let neighborMaskPtr, let prevMaskPtr, prevMask?.count == n {
+                var glitch: [Int] = []
+                for y in 0..<height {
+                    let row = y * width
+                    for x in 0..<width {
+                        let i = row + x
+                        guard maskPtr[i] > t, neighborMaskPtr[i] <= t, prevMaskPtr[i] <= t else { continue }
+                        // A pixel whose source changed against BOTH neighbours
+                        // is newly arriving foreground, not a flicker: a
+                        // fast-moving hand is absent from both masks but
+                        // present in the source. Never zero such pixels.
+                        if prevSourceValid, let neighborSourcePtr, let prevSourcePtr,
+                           !isStatic(source: sourcePtr, neighbor: prevSourcePtr, at: i,
+                                     threshold: policy.motionThreshold),
+                           !isStatic(source: sourcePtr, neighbor: neighborSourcePtr, at: i,
+                                     threshold: policy.motionThreshold) {
+                            continue
+                        }
+                        glitch.append(i)
+                    }
                 }
-                // Persistent in EITHER neighbour: the outline flickers
-                // on alternate frames, so requiring the successor
-                // alone misses it. Static against whichever neighbour
-                // has it, and never against both (moving foreground).
-                guard neighborMask[i] > 1 || ((prevMask?.count == mask.count) ? prevMask![i] > 1 : false) else { continue }
-                let staticAgainstSuccessor = isStaticData(source: source, neighbor: neighborSource, at: i, threshold: policy.motionThreshold)
-                let staticAgainstPredecessor = prevSource == nil || prevSource!.count < width * height * 4
-                    || isStaticData(source: source, neighbor: prevSource!, at: i, threshold: policy.motionThreshold)
-                guard staticAgainstSuccessor || staticAgainstPredecessor,
-                      !(neighborSource.count >= width * height * 4
-                        && prevSource != nil && prevSource!.count >= width * height * 4
-                        && !staticAgainstSuccessor && !staticAgainstPredecessor) else { continue }
-                out[i] = min(out[i], minOfCandidatesData(candidates, at: i))
-            }
-        }
-        // Seeded-core pass: static foreground beyond the gap from
-        // every moving opaque component is background that every
-        // head agreed on. Static subjects are safe: with no moving
-        // core the pass is skipped entirely.
-        suppressAttachedStaticPatches(out: &out, mask: mask, neighborMask: neighborMask,
-                                      neighborSource: neighborSource, source: source,
-                                       width: width, height: height, policy: policy, prevSource: prevSource)
-        // Unsupported-foreground pass: a low-alpha pixel whose every
-        // path to opaque foreground runs through a long stretch of
-        // weak alpha is a detached halo outline, not subject edge.
-        // Static, persistent pixels only; moving foreground is safe.
-        suppressUnsupportedForeground(out: &out, mask: mask,
-                                     neighborMask: neighborMask,
-                                     neighborSource: neighborSource, source: source,
-                                     width: width, height: height, policy: policy,
-                                     prevMask: prevMask, prevSource: prevSource)
-        // One-frame glitch suppression: a foreground region that is
-        // absent from BOTH neighbours is a model flicker, not a
-        // subject. Moving subjects are present in at least one
-        // neighbour (they move, they do not teleport), and static
-        // subjects are present in both. Only removes pixels that
-        // are foreground here and background in both neighbours.
-        if let neighborMask, neighborMask.count == mask.count,
-           let prevMask, prevMask.count == mask.count {
-            var glitch: [Int] = []
-            for i in 0..<mask.count where mask[i] > t && neighborMask[i] <= t && prevMask[i] <= t {
-                // A pixel whose source changed against BOTH neighbours
-                // is newly arriving foreground, not a flicker: a
-                // fast-moving hand is absent from both masks but
-                // present in the source. Never zero such pixels.
-                if let prevSource, prevSource.count >= width * height * 4,
-                   let neighborSource, neighborSource.count >= width * height * 4,
-                   !isStaticData(source: source, neighbor: prevSource, at: i, threshold: policy.motionThreshold),
-                   !isStaticData(source: source, neighbor: neighborSource, at: i, threshold: policy.motionThreshold) {
-                    continue
+                // A whole subject cannot appear in one frame only; cap
+                // the removal so a flickering subject is never gutted.
+                var foregroundCount = 0
+                for i in 0..<n where maskPtr[i] > t { foregroundCount += 1 }
+                if Double(glitch.count) < policy.majorComponentFraction
+                    * Double(foregroundCount) {
+                    for i in glitch { outPtr[i] = 0 }
                 }
-                glitch.append(i)
             }
-            // A whole subject cannot appear in one frame only; cap
-            // the removal so a flickering subject is never gutted.
-            if Double(glitch.count) < policy.majorComponentFraction
-                * Double(mask.filter { $0 > t }.count) {
-                for i in glitch { out[i] = 0 }
-            }
+            // Interior-hole restore: a pixel lowered by any pass above
+            // that is now enclosed by surviving foreground and was
+            // foreground in the input mask is a bridge through a genuine
+            // gap (paw, ear, ring) — cleanup cut it, not the subject.
+            // Runs last so it also repairs one-frame glitch cuts.
+            restoreInteriorHoles(out: outPtr, input: maskPtr, width: width, height: height)
         }
-        // Interior-hole restore: a pixel lowered by any pass above
-        // that is now enclosed by surviving foreground and was
-        // foreground in the input mask is a bridge through a genuine
-        // gap (paw, ear, ring) — cleanup cut it, not the subject.
-        // Runs last so it also repairs one-frame glitch cuts.
-        restoreInteriorHoles(out: &out, input: mask, width: width, height: height)
         return out
     }
 
@@ -241,55 +318,21 @@ enum BackgroundContamination {
         return best
     }
 
-    private static func disagrees(_ candidates: [Data], at i: Int, threshold: UInt8) -> Bool {
-        var first: Bool?
-        for c in candidates {
-            let v = c[i] > threshold
-            if let f = first, f != v { return true }
-            first = v
-        }
-        return false
-    }
-
-    private static func minOfCandidatesData(_ candidates: [Data], at i: Int) -> UInt8 {
-        candidates.map { $0[i] }.min() ?? 0
-    }
-
-    private static func isStaticData(source: Data, neighbor: Data, at i: Int, threshold: Int) -> Bool {
-        let base = i * 4
-        for c in 0..<4 {
-            if abs(Int(source[base + c]) - Int(neighbor[base + c])) > threshold { return false }
-        }
-        return true
-    }
-
     private static func isStatic(source: UnsafePointer<UInt8>, neighbor: UnsafePointer<UInt8>,
                                  at i: Int, threshold: Int) -> Bool {
         let base = i * 4
-        for c in 0..<4 {
-            if abs(Int(source[base + c]) - Int(neighbor[base + c])) > threshold { return false }
+        // Byte-identical pixels are static for any non-negative
+        // threshold; one 32-bit load replaces four channel checks.
+        if threshold >= 0,
+           UnsafeRawPointer(source).advanced(by: base).loadUnaligned(as: UInt32.self)
+               == UnsafeRawPointer(neighbor).advanced(by: base).loadUnaligned(as: UInt32.self) {
+            return true
         }
+        if abs(Int(source[base]) - Int(neighbor[base])) > threshold { return false }
+        if abs(Int(source[base &+ 1]) - Int(neighbor[base &+ 1])) > threshold { return false }
+        if abs(Int(source[base &+ 2]) - Int(neighbor[base &+ 2])) > threshold { return false }
+        if abs(Int(source[base &+ 3]) - Int(neighbor[base &+ 3])) > threshold { return false }
         return true
-    }
-
-    /// Binds every candidate `Data` to a raw pointer for the duration of
-    /// `body`, avoiding per-pixel `Data` subscripting in hot loops.
-    private static func withCandidatePointers(
-        _ candidates: [Data],
-        _ body: ([UnsafePointer<UInt8>]) -> Void
-    ) {
-        var pointers: [UnsafePointer<UInt8>] = []
-        pointers.reserveCapacity(candidates.count)
-        func bind(_ idx: Int) {
-            if idx == candidates.count { body(pointers); return }
-            candidates[idx].withUnsafeBytes { raw in
-                guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                pointers.append(base)
-                bind(idx + 1)
-                pointers.removeLast()
-            }
-        }
-        bind(0)
     }
 
     /// Exact `gap` iterations of 4-neighbour dilation of `seeds` via a
@@ -301,272 +344,322 @@ enum BackgroundContamination {
         let n = width * height
         guard gap > 0, seeds.contains(true) else { return seeds }
         if gap >= width + height - 1 { return [Bool](repeating: true, count: n) }
-        var dist = [Int32](repeating: Int32(gap + 1), count: n)
-        for i in 0..<n where seeds[i] { dist[i] = 0 }
-        for y in 0..<height {
-            let row = y * width
-            for x in 0..<width {
-                let i = row + x
-                var d = dist[i]
-                if x > 0 { d = min(d, dist[i - 1] + 1) }
-                if y > 0 { d = min(d, dist[i - width] + 1) }
-                dist[i] = d
-            }
-        }
-        for y in stride(from: height - 1, through: 0, by: -1) {
-            let row = y * width
-            for x in stride(from: width - 1, through: 0, by: -1) {
-                let i = row + x
-                var d = dist[i]
-                if x + 1 < width { d = min(d, dist[i + 1] + 1) }
-                if y + 1 < height { d = min(d, dist[i + width] + 1) }
-                dist[i] = d
-            }
-        }
         var result = [Bool](repeating: false, count: n)
-        for i in 0..<n { result[i] = dist[i] <= Int32(gap) }
+        seeds.withUnsafeBytes { sRaw in
+            result.withUnsafeMutableBytes { rRaw in
+                guard let sBase = sRaw.baseAddress, let rBase = rRaw.baseAddress else { return }
+                dilatedCore(UnsafeRawPointer(sBase).assumingMemoryBound(to: UInt8.self),
+                            width: width, height: height, gap: gap,
+                            out: UnsafeMutableRawPointer(rBase).assumingMemoryBound(to: UInt8.self))
+            }
+        }
         return result
     }
 
-    private static func suppressDetachedComponents(out: inout Data, mask: Data, candidates: [Data],
-                                                   neighborMask: Data?, neighborSource: Data?, source: Data,
+    /// `[UInt8]` twin of `dilated` (non-zero seed / result byte) for
+    /// internal passes that already work in bytes.
+    private static func dilated(_ seeds: [UInt8], width: Int, height: Int, gap: Int) -> [UInt8] {
+        let n = width * height
+        guard gap > 0, seeds.contains(where: { $0 != 0 }) else { return seeds }
+        if gap >= width + height - 1 { return [UInt8](repeating: 1, count: n) }
+        var result = [UInt8](repeating: 0, count: n)
+        seeds.withUnsafeBytes { sRaw in
+            result.withUnsafeMutableBytes { rRaw in
+                guard let sBase = sRaw.baseAddress, let rBase = rRaw.baseAddress else { return }
+                dilatedCore(UnsafeRawPointer(sBase).assumingMemoryBound(to: UInt8.self),
+                            width: width, height: height, gap: gap,
+                            out: UnsafeMutableRawPointer(rBase).assumingMemoryBound(to: UInt8.self))
+            }
+        }
+        return result
+    }
+
+    /// Shared two-pass L1 distance transform over raw bytes: `seeds`
+    /// non-zero marks a seed, `out` receives 1 where the Manhattan
+    /// distance to the nearest seed is <= `gap`. `dist` is scratch;
+    /// `seeds` / `out` must have `width * height` bytes.
+    private static func dilatedCore(_ seeds: UnsafePointer<UInt8>,
+                                    width: Int, height: Int, gap: Int,
+                                    out: UnsafeMutablePointer<UInt8>) {
+        let n = width * height
+        var dist = [Int32](repeating: Int32(gap + 1), count: n)
+        dist.withUnsafeMutableBufferPointer { dp in
+            for i in 0..<n where seeds[i] != 0 { dp[i] = 0 }
+            for y in 0..<height {
+                let row = y * width
+                for x in 0..<width {
+                    let i = row + x
+                    var d = dp[i]
+                    if x > 0 { let v = dp[i - 1] &+ 1; if v < d { d = v } }
+                    if y > 0 { let v = dp[i - width] &+ 1; if v < d { d = v } }
+                    dp[i] = d
+                }
+            }
+            for y in stride(from: height - 1, through: 0, by: -1) {
+                let row = y * width
+                for x in stride(from: width - 1, through: 0, by: -1) {
+                    let i = row + x
+                    var d = dp[i]
+                    if x + 1 < width { let v = dp[i + 1] &+ 1; if v < d { d = v } }
+                    if y + 1 < height { let v = dp[i + width] &+ 1; if v < d { d = v } }
+                    dp[i] = d
+                }
+            }
+            let cap = Int32(gap)
+            for i in 0..<n { out[i] = dp[i] <= cap ? 1 : 0 }
+        }
+    }
+
+    private static func suppressDetachedComponents(out: UnsafeMutablePointer<UInt8>,
+                                                   mask: UnsafePointer<UInt8>,
+                                                   candidates: [UnsafePointer<UInt8>],
+                                                   neighborMask: UnsafePointer<UInt8>,
+                                                   neighborSource: UnsafePointer<UInt8>,
+                                                   source: UnsafePointer<UInt8>,
+                                                   prevMask: UnsafePointer<UInt8>?,
+                                                   prevSource: UnsafePointer<UInt8>?,
+                                                   prevSourceValid: Bool,
                                                    width: Int, height: Int,
                                                    policy: BackgroundCleanupPolicy,
-                                                   prevMask: Data? = nil, prevSource: Data? = nil,
-                                                   lowThreshold: UInt8 = 127,
-                                                   condemned: inout [Bool]?) {
-        guard let neighborMask, neighborMask.count == mask.count,
-              let neighborSource, neighborSource.count >= width * height * 4 else { return }
+                                                   lowThreshold: UInt8,
+                                                   condemned: inout [UInt8]) {
         let t = policy.foregroundThreshold
         let lt = min(lowThreshold, t)
         let n = width * height
-        // Bind all Data to raw pointers once for the hot loops.
-        var maskPtr: UnsafePointer<UInt8>?
-        mask.withUnsafeBytes { maskPtr = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
-        var neighborPtr: UnsafePointer<UInt8>?
-        neighborMask.withUnsafeBytes { neighborPtr = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
-        var sourcePtr: UnsafePointer<UInt8>?
-        source.withUnsafeBytes { sourcePtr = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
-        var neighborSourcePtr: UnsafePointer<UInt8>?
-        neighborSource.withUnsafeBytes { neighborSourcePtr = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
-        var prevMaskPtr: UnsafePointer<UInt8>?
-        prevMask?.withUnsafeBytes { prevMaskPtr = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
-        var prevSourcePtr: UnsafePointer<UInt8>?
-        prevSource?.withUnsafeBytes { prevSourcePtr = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
-        guard let maskPtr, let neighborPtr, let sourcePtr, let neighborSourcePtr else { return }
         var labels = [Int32](repeating: -1, count: n)
         var components: [[Int]] = []
-        var stack: [Int] = []
-        for start in 0..<n where maskPtr[start] > lt && labels[start] < 0 {
-            let id = Int32(components.count)
-            labels[start] = id
-            stack = [start]
-            var pixels: [Int] = []
-            while let i = stack.popLast() {
-                pixels.append(i)
-                let x = i % width, y = i / width
-                if x > 0 {
-                    let j = i - 1
-                    if labels[j] < 0, maskPtr[j] > lt { labels[j] = id; stack.append(j) }
-                }
-                if x < width - 1 {
-                    let j = i + 1
-                    if labels[j] < 0, maskPtr[j] > lt { labels[j] = id; stack.append(j) }
-                }
-                if y > 0 {
-                    let j = i - width
-                    if labels[j] < 0, maskPtr[j] > lt { labels[j] = id; stack.append(j) }
-                }
-                if y < height - 1 {
-                    let j = i + width
-                    if labels[j] < 0, maskPtr[j] > lt { labels[j] = id; stack.append(j) }
-                }
-            }
-            components.append(pixels)
-        }
-        guard components.count > 1 else { return }
-        let totalForeground = components.reduce(0) { $0 + $1.count }
-        // Anchor "main" on the neighbour, not on size: the subject
-        // persists across frames, a background patch can briefly
-        // outsize it. The component with the largest overlap with the
-        // neighbour's foreground is the subject, whatever its size.
-        var overlaps: [Int] = []
-        overlaps.reserveCapacity(components.count)
-        for c in components {
-            var cnt = 0
-            for px in c where neighborPtr[px] > lt { cnt += 1 }
-            overlaps.append(cnt)
-        }
-        let main = components.indices.max(by: {
-            overlaps[$0] < overlaps[$1] || (overlaps[$0] == overlaps[$1] && components[$0].count < components[$1].count)
-        })!
-        // Dilate the main component by the detachment gap once via the
-        // exact two-pass L1 distance transform.
-        var seeds = [Bool](repeating: false, count: n)
-        for i in components[main] { seeds[i] = true }
-        let nearMain = dilated(seeds, width: width, height: height, gap: policy.detachmentGap)
-        // Border ring colours (dominant background) for the colour
-        // gate that protects large legitimate secondary subjects.
-        var ring: [(Int, Int, Int)] = []
-        for x in stride(from: 0, to: width, by: 16) {
-            ring.append((Int(sourcePtr[x * 4]), Int(sourcePtr[x * 4 + 1]), Int(sourcePtr[x * 4 + 2])))
-            let last = ((height - 1) * width + x) * 4
-            ring.append((Int(sourcePtr[last]), Int(sourcePtr[last + 1]), Int(sourcePtr[last + 2])))
-        }
-        for y in stride(from: 0, to: height, by: 16) {
-            let l = y * width * 4
-            ring.append((Int(sourcePtr[l]), Int(sourcePtr[l + 1]), Int(sourcePtr[l + 2])))
-            let r = (y * width + width - 1) * 4
-            ring.append((Int(sourcePtr[r]), Int(sourcePtr[r + 1]), Int(sourcePtr[r + 2])))
-        }
-        // Cache border-colour matches by exact RGB: the same
-        // source colours recur across a component.
-        var colourCache: [UInt32: Bool] = [:]
-        func isBorderColour(_ i: Int) -> Bool {
-            let base = i * 4
-            let key = UInt32(sourcePtr[base]) << 16 | UInt32(sourcePtr[base + 1]) << 8 | UInt32(sourcePtr[base + 2])
-            if let hit = colourCache[key] { return hit }
-            let r = Int(sourcePtr[base]), g = Int(sourcePtr[base + 1]), b = Int(sourcePtr[base + 2])
-            let hit = ring.contains { c in
-                let dr = r - c.0, dg = g - c.1, db = b - c.2
-                return dr * dr + dg * dg + db * db <= 24 * 24 * 3
-            }
-            colourCache[key] = hit
-            return hit
-        }
-        func borderColourShare(_ pixels: [Int]) -> Double {
-            guard !pixels.isEmpty else { return 0 }
-            var cnt = 0
-            for px in pixels where isBorderColour(px) { cnt += 1 }
-            return Double(cnt) / Double(pixels.count)
-        }
-        for (id, pixels) in components.enumerated() where id != main {
-            // A component larger than the major cap is still removable
-            // when it is background-coloured (matches the border ring):
-            // a large frozen patch of background, not a subject.
-            let isMajor = Double(pixels.count) >= policy.majorComponentFraction * Double(totalForeground)
-            let colourShare = borderColourShare(pixels)
-            guard !isMajor || colourShare >= policy.componentEvidenceFraction else { continue }
-            let detached = pixels.allSatisfy { !nearMain[$0] }
-            guard detached else { continue }
-            let touchesBorder = pixels.contains { $0 % width == 0 || $0 % width == width - 1 || $0 < width || $0 >= width * (height - 1) }
-            // Interior (non-border) components need the border-colour
-            // gate too: a flickering background fragment can sit
-            // inside the frame, but a subject's interior detail does
-            // not share the border's colours.
-            if !touchesBorder || isMajor {
-                guard colourShare >= policy.componentEvidenceFraction else { continue }
-            }
-            // Persistent in EITHER neighbour: the patch flickers,
-            // so requiring the successor alone misses alternate
-            // frames.
-            var persistentCount = 0
-            var staticCount = 0
-            for px in pixels {
-                if neighborPtr[px] > lt || (prevMaskPtr != nil && prevMaskPtr![px] > lt) { persistentCount += 1 }
-                if isStatic(source: sourcePtr, neighbor: neighborSourcePtr, at: px, threshold: policy.motionThreshold) { staticCount += 1 }
-            }
-            let persistentShare = Double(persistentCount) / Double(pixels.count)
-            let staticShare = Double(staticCount) / Double(pixels.count)
-            guard persistentShare >= policy.componentEvidenceFraction,
-                  staticShare >= policy.componentEvidenceFraction else { continue }
-            // All heads agreeing wrongly: only border + static +
-            // persistent evidence can remove it, and then to zero.
-            // Head disagreement alone caps it at the tightest head.
-            for i in pixels {
-                // Never zero a pixel whose source changed against
-                // BOTH neighbours: that is newly arriving foreground
-                // (a fast hand), not a persistent static patch.
-                if let prevSourcePtr, let prevSource, prevSource.count >= width * height * 4,
-                   !isStatic(source: sourcePtr, neighbor: prevSourcePtr, at: i, threshold: policy.motionThreshold),
-                   !isStatic(source: sourcePtr, neighbor: neighborSourcePtr, at: i, threshold: policy.motionThreshold) {
-                    continue
-                }
-                // The low-threshold pass removes the halo: zero every
-                // pixel of a condemned component. (The high-threshold
-                // pass caps at the tightest head when heads disagree,
-                // since the core may still be subject.)
-                if lowThreshold < t {
-                    out[i] = 0
-                } else {
-                    withCandidatePointers(candidates) { cps in
-                        out[i] = disagrees(cps, at: i, threshold: t) ? minOfCandidates(cps, at: i) : 0
+        var stack: [Int32] = []
+        stack.reserveCapacity(n)
+        labels.withUnsafeMutableBufferPointer { labelBuf in
+                guard let labelPtr = labelBuf.baseAddress else { return }
+                for start in 0..<n where mask[start] > lt && labelPtr[start] < 0 {
+                    let id = Int32(components.count)
+                    labelPtr[start] = id
+                    stack.removeAll(keepingCapacity: true)
+                    stack.append(Int32(start))
+                    var pixels: [Int] = []
+                    while let i32 = stack.popLast() {
+                        let i = Int(i32)
+                        pixels.append(i)
+                        let y = i / width
+                        let x = i - y * width
+                        if x > 0 {
+                            let j = i - 1
+                            if labelPtr[j] < 0, mask[j] > lt { labelPtr[j] = id; stack.append(Int32(j)) }
+                        }
+                        if x < width - 1 {
+                            let j = i + 1
+                            if labelPtr[j] < 0, mask[j] > lt { labelPtr[j] = id; stack.append(Int32(j)) }
+                        }
+                        if y > 0 {
+                            let j = i - width
+                            if labelPtr[j] < 0, mask[j] > lt { labelPtr[j] = id; stack.append(Int32(j)) }
+                        }
+                        if y < height - 1 {
+                            let j = i + width
+                            if labelPtr[j] < 0, mask[j] > lt { labelPtr[j] = id; stack.append(Int32(j)) }
+                        }
                     }
-                }
-                if condemned != nil { condemned![i] = true }
-            }
-        }
-    }
-    ///
-    /// Seeded-core pass: the opaque foreground persistent across both
-    /// frames is labelled into components. A component with at least
-    /// one moving pixel is a subject core; the subject's halo is
-    /// attached to it. Static foreground farther than
-    /// `subjectCoreGap` from every seeded component is not the
-    /// subject's halo — it is the model's background hallucination
-    /// (a frozen net/sail rendered as a person). Static subjects have
-    /// no moving pixels, so the pass is skipped entirely when no
-    /// component is seeded. Moving foreground is never removed:
-    /// only static pixels beyond the gap are zeroed.
-    private static func suppressAttachedStaticPatches(out: inout Data, mask: Data,
-                                                       neighborMask: Data?, neighborSource: Data?,
-                                                       source: Data, width: Int, height: Int,
-                                                       policy: BackgroundCleanupPolicy,
-                                                       prevSource: Data? = nil) {
-        guard let neighborMask, neighborMask.count == mask.count,
-              let neighborSource, neighborSource.count >= width * height * 4 else { return }
-        let t = policy.foregroundThreshold
-        var maskPtr: UnsafePointer<UInt8>?
-        mask.withUnsafeBytes { maskPtr = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
-        var neighborPtr: UnsafePointer<UInt8>?
-        neighborMask.withUnsafeBytes { neighborPtr = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
-        var sourcePtr: UnsafePointer<UInt8>?
-        source.withUnsafeBytes { sourcePtr = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
-        var neighborSourcePtr: UnsafePointer<UInt8>?
-        neighborSource.withUnsafeBytes { neighborSourcePtr = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
-        var prevSourcePtr: UnsafePointer<UInt8>?
-        prevSource?.withUnsafeBytes { prevSourcePtr = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
-        guard let maskPtr, let neighborPtr, let sourcePtr, let neighborSourcePtr else { return }
-        let n = width * height
-        // Label opaque foreground persistent across both frames.
-        var labels = [Int32](repeating: -1, count: n)
-        var sizes: [Int] = []
-        var stack: [Int] = []
-        for start in 0..<n where maskPtr[start] > t && neighborPtr[start] > t
-            && labels[start] < 0 {
-            let id = Int32(sizes.count)
-            labels[start] = id
-            stack = [start]
-            var count = 0
-            while let i = stack.popLast() {
-                count += 1
-                let x = i % width, y = i / width
-                if x > 0 {
-                    let j = i - 1
-                    if labels[j] < 0, maskPtr[j] > t, neighborPtr[j] > t { labels[j] = id; stack.append(j) }
-                }
-                if x < width - 1 {
-                    let j = i + 1
-                    if labels[j] < 0, maskPtr[j] > t, neighborPtr[j] > t { labels[j] = id; stack.append(j) }
-                }
-                if y > 0 {
-                    let j = i - width
-                    if labels[j] < 0, maskPtr[j] > t, neighborPtr[j] > t { labels[j] = id; stack.append(j) }
-                }
-                if y < height - 1 {
-                    let j = i + width
-                    if labels[j] < 0, maskPtr[j] > t, neighborPtr[j] > t { labels[j] = id; stack.append(j) }
+                    components.append(pixels)
                 }
             }
-            sizes.append(count)
+            guard components.count > 1 else { return }
+            let totalForeground = components.reduce(0) { $0 + $1.count }
+            // Anchor "main" on the neighbour, not on size: the subject
+            // persists across frames, a background patch can briefly
+            // outsize it. The component with the largest overlap with the
+            // neighbour's foreground is the subject, whatever its size.
+            var overlaps: [Int] = []
+            overlaps.reserveCapacity(components.count)
+            for c in components {
+                var cnt = 0
+                for px in c where neighborMask[px] > lt { cnt += 1 }
+                overlaps.append(cnt)
+            }
+            // `components.count > 1` was guarded above, so a maximum exists.
+            guard let main = components.indices.max(by: {
+                overlaps[$0] < overlaps[$1] || (overlaps[$0] == overlaps[$1] && components[$0].count < components[$1].count)
+            }) else { return }
+            // Dilate the main component by the detachment gap once via the
+            // exact two-pass L1 distance transform.
+            var seeds = [UInt8](repeating: 0, count: n)
+            for i in components[main] { seeds[i] = 1 }
+            let nearMain = dilated(seeds, width: width, height: height, gap: policy.detachmentGap)
+            // Border ring colours (dominant background) for the colour
+            // gate that protects large legitimate secondary subjects.
+            // Deduplicated: the same few colours recur across the ring.
+            var seenRing: Set<UInt32> = []
+            seenRing.reserveCapacity(256)
+            var ringR: [Int32] = []
+            var ringG: [Int32] = []
+            var ringB: [Int32] = []
+            func appendRing(_ byteOffset: Int) {
+                let r = Int32(source[byteOffset]), g = Int32(source[byteOffset &+ 1]), b = Int32(source[byteOffset &+ 2])
+                let key = UInt32(bitPattern: r) << 16 | UInt32(bitPattern: g) << 8 | UInt32(bitPattern: b)
+                if seenRing.insert(key).inserted {
+                    ringR.append(r); ringG.append(g); ringB.append(b)
+                }
+            }
+            for x in stride(from: 0, to: width, by: 16) {
+                appendRing(x * 4)
+                appendRing(((height - 1) * width + x) * 4)
+            }
+            for y in stride(from: 0, to: height, by: 16) {
+                appendRing(y * width * 4)
+                appendRing((y * width + width - 1) * 4)
+            }
+            let ringCount = ringR.count
+            // Cache border-colour matches by exact RGB: the same
+            // source colours recur across a component.
+            var colourCache: [UInt32: Bool] = [:]
+            func isBorderColour(_ i: Int) -> Bool {
+                let base = i * 4
+                let key = UInt32(source[base]) << 16 | UInt32(source[base &+ 1]) << 8 | UInt32(source[base &+ 2])
+                if let hit = colourCache[key] { return hit }
+                let r = Int32(source[base]), g = Int32(source[base &+ 1]), b = Int32(source[base &+ 2])
+                var hit = false
+                for k in 0..<ringCount {
+                    let dr = Int(r - ringR[k]), dg = Int(g - ringG[k]), db = Int(b - ringB[k])
+                    // Bounding-box rejection: a single channel off by
+                    // >= 42 already exceeds 24*24*3 (42*42 = 1764).
+                    if abs(dr) > 41 || abs(dg) > 41 || abs(db) > 41 { continue }
+                    if dr * dr + dg * dg + db * db <= 24 * 24 * 3 { hit = true; break }
+                }
+                colourCache[key] = hit
+                return hit
+            }
+            func borderColourShare(_ pixels: [Int]) -> Double {
+                guard !pixels.isEmpty else { return 0 }
+                var cnt = 0
+                for px in pixels where isBorderColour(px) { cnt += 1 }
+                return Double(cnt) / Double(pixels.count)
+            }
+            for (id, pixels) in components.enumerated() where id != main {
+                // Cheapest rejection first: an attached component can
+                // never be condemned, whatever its colours.
+                let detached = pixels.allSatisfy { nearMain[$0] == 0 }
+                guard detached else { continue }
+                let touchesBorder = pixels.contains {
+                    $0 < width || $0 >= n - width || $0 % width == 0 || $0 % width == width - 1
+                }
+                // A component larger than the major cap is still removable
+                // when it is background-coloured (matches the border ring):
+                // a large frozen patch of background, not a subject.
+                let isMajor = Double(pixels.count) >= policy.majorComponentFraction * Double(totalForeground)
+                // Colour share is only ever consulted for major or
+                // interior components; skip the scan otherwise.
+                if isMajor || !touchesBorder {
+                    guard borderColourShare(pixels) >= policy.componentEvidenceFraction else { continue }
+                }
+                // Persistent in EITHER neighbour: the patch flickers,
+                // so requiring the successor alone misses alternate
+                // frames.
+                var persistentCount = 0
+                var staticCount = 0
+                for px in pixels {
+                    if neighborMask[px] > lt || (prevMask != nil && prevMask![px] > lt) { persistentCount += 1 }
+                    if isStatic(source: source, neighbor: neighborSource, at: px,
+                               threshold: policy.motionThreshold) { staticCount += 1 }
+                }
+                let persistentShare = Double(persistentCount) / Double(pixels.count)
+                let staticShare = Double(staticCount) / Double(pixels.count)
+                guard persistentShare >= policy.componentEvidenceFraction,
+                      staticShare >= policy.componentEvidenceFraction else { continue }
+                // All heads agreeing wrongly: only border + static +
+                // persistent evidence can remove it, and then to zero.
+                // Head disagreement alone caps it at the tightest head.
+                for i in pixels {
+                    // Never zero a pixel whose source changed against
+                    // BOTH neighbours: that is newly arriving foreground
+                    // (a fast hand), not a persistent static patch.
+                    if prevSourceValid, let prevSourcePtr = prevSource,
+                       !isStatic(source: source, neighbor: prevSourcePtr, at: i,
+                                 threshold: policy.motionThreshold),
+                       !isStatic(source: source, neighbor: neighborSource, at: i,
+                                 threshold: policy.motionThreshold) {
+                        continue
+                    }
+                    // The low-threshold pass removes the halo: zero every
+                    // pixel of a condemned component. (The high-threshold
+                    // pass caps at the tightest head when heads disagree,
+                    // since the core may still be subject.)
+                    if lowThreshold < t {
+                        out[i] = 0
+                    } else {
+                        out[i] = disagrees(candidates, at: i, threshold: t) ? minOfCandidates(candidates, at: i) : 0
+                    }
+                    condemned[i] = 1
+                }
+            }
         }
+        ///
+        /// Seeded-core pass: the opaque foreground persistent across both
+        /// frames is labelled into components. A component with at least
+        /// one moving pixel is a subject core; the subject's halo is
+        /// attached to it. Static foreground farther than
+        /// `subjectCoreGap` from every seeded component is not the
+        /// subject's halo — it is the model's background hallucination
+        /// (a frozen net/sail rendered as a person). Static subjects have
+        /// no moving pixels, so the pass is skipped entirely when no
+        /// component is seeded. Moving foreground is never removed:
+        /// only static pixels beyond the gap are zeroed.
+        private static func suppressAttachedStaticPatches(out: UnsafeMutablePointer<UInt8>,
+                                                           mask: UnsafePointer<UInt8>,
+                                                           neighborMask: UnsafePointer<UInt8>,
+                                                           neighborSource: UnsafePointer<UInt8>,
+                                                           source: UnsafePointer<UInt8>,
+                                                           prevSource: UnsafePointer<UInt8>?,
+                                                           prevSourceValid: Bool,
+                                                           width: Int, height: Int,
+                                                           policy: BackgroundCleanupPolicy) {
+            let t = policy.foregroundThreshold
+            let n = width * height
+            // Label opaque foreground persistent across both frames.
+            var labels = [Int32](repeating: -1, count: n)
+            var sizes: [Int] = []
+            var stack: [Int32] = []
+            stack.reserveCapacity(n)
+            labels.withUnsafeMutableBufferPointer { labelBuf in
+                guard let labelPtr = labelBuf.baseAddress else { return }
+                for start in 0..<n where mask[start] > t && neighborMask[start] > t
+                        && labelPtr[start] < 0 {
+                        let id = Int32(sizes.count)
+                        labelPtr[start] = id
+                    stack.removeAll(keepingCapacity: true)
+                    stack.append(Int32(start))
+                    var count = 0
+                    while let i32 = stack.popLast() {
+                        let i = Int(i32)
+                        count += 1
+                        let y = i / width
+                        let x = i - y * width
+                        if x > 0 {
+                            let j = i - 1
+                            if labelPtr[j] < 0, mask[j] > t, neighborMask[j] > t { labelPtr[j] = id; stack.append(Int32(j)) }
+                        }
+                        if x < width - 1 {
+                            let j = i + 1
+                            if labelPtr[j] < 0, mask[j] > t, neighborMask[j] > t { labelPtr[j] = id; stack.append(Int32(j)) }
+                        }
+                        if y > 0 {
+                            let j = i - width
+                            if labelPtr[j] < 0, mask[j] > t, neighborMask[j] > t { labelPtr[j] = id; stack.append(Int32(j)) }
+                        }
+                        if y < height - 1 {
+                            let j = i + width
+                            if labelPtr[j] < 0, mask[j] > t, neighborMask[j] > t { labelPtr[j] = id; stack.append(Int32(j)) }
+                        }
+                    }
+                        sizes.append(count)
+                }
+            }
         guard !sizes.isEmpty else { return }
         // Seed: a component counts as subject only when some of its
         // pixels move between frames. A minimum size keeps a few
         // stray moving pixels from seeding a dust component.
         var seeded = [Bool](repeating: false, count: sizes.count)
         for i in 0..<n where labels[i] >= 0 {
-            if !isStatic(source: sourcePtr, neighbor: neighborSourcePtr, at: i,
+            if !isStatic(source: source, neighbor: neighborSource, at: i,
                          threshold: policy.motionThreshold) {
                 seeded[Int(labels[i])] = true
             }
@@ -576,16 +669,24 @@ enum BackgroundContamination {
         // Dilate the seeded cores by the gap once via the exact two-pass
         // L1 distance transform: anything within the gap of a seeded
         // core is the subject's own halo.
-        var coreSeeds = [Bool](repeating: false, count: n)
-        for i in 0..<n where seededIDs.contains(Int(labels[i])) { coreSeeds[i] = true }
+        var coreSeeds = [UInt8](repeating: 0, count: n)
+        for i in 0..<n where seededIDs.contains(Int(labels[i])) { coreSeeds[i] = 1 }
         let nearCore = dilated(coreSeeds, width: width, height: height, gap: policy.subjectCoreGap)
-        for i in 0..<n where out[i] > 1 && !nearCore[i] {
-            if isStatic(source: sourcePtr, neighbor: neighborSourcePtr, at: i,
-                        threshold: policy.motionThreshold),
-               !(prevSource != nil && prevSource!.count >= width * height * 4
-                 && prevSourcePtr != nil
-                 && !isStatic(source: sourcePtr, neighbor: prevSourcePtr!, at: i, threshold: policy.motionThreshold)) {
-                out[i] = 0
+        for y in 0..<height {
+            let row = y * width
+            for x in 0..<width {
+                let i = row + x
+                guard out[i] > 1, nearCore[i] == 0 else { continue }
+                var arriving = false
+                if prevSourceValid, let prevPtr = prevSource,
+                   !isStatic(source: source, neighbor: prevPtr, at: i,
+                             threshold: policy.motionThreshold) {
+                    arriving = true
+                }
+                if isStatic(source: source, neighbor: neighborSource, at: i,
+                            threshold: policy.motionThreshold), !arriving {
+                    out[i] = 0
+                }
             }
         }
     }
@@ -606,19 +707,32 @@ enum BackgroundContamination {
     /// true cost is <= budget, and `> budget` for the rest.
     static func geodesicSupportCost(_ mask: Data, floor: Int,
                                            width: Int, height: Int, budget: Int) -> [Int32] {
-        let n = width * height
         var maskPtr: UnsafePointer<UInt8>?
         mask.withUnsafeBytes { maskPtr = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
-        guard let maskPtr else { return [Int32](repeating: Int32.max, count: n) }
+        guard let maskPtr else { return [Int32](repeating: Int32.max, count: width * height) }
+        return geodesicSupportCost(maskPtr, count: width * height, floor: floor,
+                                   width: width, height: height, budget: budget)
+    }
+
+    /// Pointer form of `geodesicSupportCost` for internal callers that
+    /// already hold the mask buffer.
+    private static func geodesicSupportCost(_ maskPtr: UnsafePointer<UInt8>, count n: Int,
+                                           floor: Int, width: Int, height: Int, budget: Int) -> [Int32] {
         let cap = Int32(budget) + 1 // sentinel: true cost > budget
         var dist = [Int32](repeating: cap, count: n)
         // Linked-list buckets: next[i] is the next pixel in the same bucket.
         var next = [Int32](repeating: -1, count: n)
         var heads = [Int32](repeating: -1, count: Int(budget) + 2)
-        var currentBucket = 0
-        func enqueue(_ d: Int32, _ i: Int) {
-            next[i] = heads[Int(d)]
-            heads[Int(d)] = Int32(i)
+        // `dist` / `next` / `heads` are never resized below, so these
+        // pointers stay valid; the Dial sweep runs entirely on them.
+        var distPtr: UnsafeMutablePointer<Int32>?
+        dist.withUnsafeMutableBufferPointer { distPtr = $0.baseAddress }
+        var nextPtr: UnsafeMutablePointer<Int32>?
+        next.withUnsafeMutableBufferPointer { nextPtr = $0.baseAddress }
+        var headsPtr: UnsafeMutablePointer<Int32>?
+        heads.withUnsafeMutableBufferPointer { headsPtr = $0.baseAddress }
+        guard let distPtr, let nextPtr, let headsPtr else {
+            return [Int32](repeating: Int32.max, count: n)
         }
         for y in 0..<height {
             for x in 0..<width {
@@ -630,78 +744,81 @@ enum BackgroundContamination {
                     || (y > 0 && maskPtr[i - width] <= 127)
                     || (y + 1 < height && maskPtr[i + width] <= 127)
                 if boundary {
-                    dist[i] = 0
-                    enqueue(0, i)
+                    distPtr[i] = 0
+                    nextPtr[i] = headsPtr[0]
+                    headsPtr[0] = Int32(i)
                 } else {
-                    dist[i] = 0
+                    distPtr[i] = 0
                 }
             }
+        }
+        // Power-of-two widths index x/y with a shift/mask instead of a
+        // division per popped pixel.
+        let widthIsPow2 = width != 0 && (width & (width - 1)) == 0
+        let widthShift = widthIsPow2 ? width.trailingZeroBitCount : 0
+        func relax(_ j: Int, _ d: Int32) {
+            let nd = d &+ Int32(max(0, floor - Int(maskPtr[j])))
+            guard nd < cap, nd < distPtr[j] else { return }
+            distPtr[j] = nd
+            nextPtr[j] = headsPtr[Int(nd)]
+            headsPtr[Int(nd)] = Int32(j)
         }
         // Dial's algorithm: scan buckets in increasing order; a
         // relaxation to distance d only ever enqueues into bucket
         // d (>= currentBucket, since weights are >= 0), so a single
         // forward sweep settles every pixel.
+        var currentBucket = 0
         while currentBucket <= budget {
-            var i = heads[currentBucket]
+            var i = headsPtr[currentBucket]
             while i >= 0 {
-                let nextInBucket = next[Int(i)]
-                let d = dist[Int(i)]
+                let nextInBucket = nextPtr[Int(i)]
+                let d = distPtr[Int(i)]
                 if d != Int32(currentBucket) {
                     // Stale entry (a shorter path was found after enqueue).
                     i = nextInBucket
                     continue
                 }
-                let x = Int(i) % width, y = Int(i) / width
-                if x > 0 { relax(Int(i) - 1, d, maskPtr, &dist, &next, &heads, floor, cap) }
-                if x + 1 < width { relax(Int(i) + 1, d, maskPtr, &dist, &next, &heads, floor, cap) }
-                if y > 0 { relax(Int(i) - width, d, maskPtr, &dist, &next, &heads, floor, cap) }
-                if y + 1 < height { relax(Int(i) + width, d, maskPtr, &dist, &next, &heads, floor, cap) }
+                let idx = Int(i)
+                let x: Int, y: Int
+                if widthIsPow2 {
+                    y = idx >> widthShift
+                    x = idx & (width - 1)
+                } else {
+                    y = idx / width
+                    x = idx - y * width
+                }
+                if x > 0 { relax(idx - 1, d) }
+                if x + 1 < width { relax(idx + 1, d) }
+                if y > 0 { relax(idx - width, d) }
+                if y + 1 < height { relax(idx + width, d) }
                 i = nextInBucket
             }
             currentBucket += 1
         }
         return dist
     }
-
-    private static func relax(_ j: Int, _ d: Int32,
-                             _ maskPtr: UnsafePointer<UInt8>,
-                             _ dist: inout [Int32], _ next: inout [Int32],
-                             _ heads: inout [Int32], _ floor: Int, _ cap: Int32) {
-        let nd = d &+ Int32(max(0, floor - Int(maskPtr[j])))
-        guard nd < cap, nd < dist[j] else { return }
-        dist[j] = nd
-        next[j] = heads[Int(nd)]
-        heads[Int(nd)] = Int32(j)
-    }
     /// Suppresses low-alpha foreground far from any opaque
     /// component in geodesic-support cost. Never touches opaque
     /// foreground.
-    private static func suppressUnsupportedForeground(out: inout Data, mask: Data,
-                                                       neighborMask: Data?, neighborSource: Data?,
-                                                       source: Data, width: Int, height: Int,
-                                                       policy: BackgroundCleanupPolicy,
-                                                       prevMask: Data? = nil, prevSource: Data? = nil) {
-        guard let neighborMask, neighborMask.count == mask.count,
-              let prevSource, prevSource.count >= width * height * 4 else { return }
+    private static func suppressUnsupportedForeground(out: UnsafeMutablePointer<UInt8>,
+                                                       neighborMask: UnsafePointer<UInt8>,
+                                                       neighborSource: UnsafePointer<UInt8>,
+                                                       source: UnsafePointer<UInt8>,
+                                                       prevMask: UnsafePointer<UInt8>?,
+                                                       prevSource: UnsafePointer<UInt8>,
+                                                       width: Int, height: Int,
+                                                       policy: BackgroundCleanupPolicy) {
+        let n = width * height
         let budget = Int32(policy.geodesicBudget)
-        let dist = geodesicSupportCost(out, floor: 128, width: width, height: height,
+        let dist = geodesicSupportCost(out, count: n, floor: 128,
+                                       width: width, height: height,
                                        budget: policy.geodesicBudget)
-        var sourcePtr: UnsafePointer<UInt8>?
-        source.withUnsafeBytes { sourcePtr = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
-        var neighborSourcePtr: UnsafePointer<UInt8>?
-        neighborSource?.withUnsafeBytes { neighborSourcePtr = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
-        var prevSourcePtr: UnsafePointer<UInt8>?
-        prevSource.withUnsafeBytes { prevSourcePtr = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
-        var neighborMaskPtr: UnsafePointer<UInt8>?
-        neighborMask.withUnsafeBytes { neighborMaskPtr = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
-        var prevMaskPtr: UnsafePointer<UInt8>?
-        prevMask?.withUnsafeBytes { prevMaskPtr = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
-        guard let sourcePtr, let neighborSourcePtr, let prevSourcePtr,
-              let neighborMaskPtr, neighborSource!.count >= width * height * 4 else { return }
-        for i in 0..<mask.count where out[i] > 32 && dist[i] > budget {
-            guard isStatic(source: sourcePtr, neighbor: neighborSourcePtr, at: i, threshold: policy.motionThreshold),
-                  isStatic(source: sourcePtr, neighbor: prevSourcePtr, at: i, threshold: policy.motionThreshold),
-                  neighborMaskPtr[i] > 32 || (prevMaskPtr != nil && prevMaskPtr![i] > 32) else { continue }
+        for i in 0..<n where out[i] > 32 && dist[i] > budget {
+            guard isStatic(source: source, neighbor: neighborSource, at: i,
+                           threshold: policy.motionThreshold),
+                  isStatic(source: source, neighbor: prevSource, at: i,
+                           threshold: policy.motionThreshold),
+                  neighborMask[i] > 32 || (prevMask != nil && prevMask![i] > 32) else { continue }
             out[i] = 0
         }
     }
@@ -713,28 +830,44 @@ enum BackgroundContamination {
     /// paw, ear, ring — is enclosed on all sides; background patches
     /// are never enclosed because surviving foreground never wraps
     /// them. Restores the input value, never raises it.
-    private static func restoreInteriorHoles(out: inout Data, input: Data,
-                                            width: Int, height: Int) {
-        guard input.count == width * height else { return }
+    private static func restoreInteriorHoles(out: UnsafeMutablePointer<UInt8>,
+                                             input: UnsafePointer<UInt8>,
+                                             width: Int, height: Int) {
+        let n = width * height
         // Flood background from the border through pixels <= 127.
-        var seen = [Bool](repeating: false, count: width * height)
-        var stack: [Int] = []
-        func seed(_ i: Int) {
-            if !seen[i], out[i] <= 127 { seen[i] = true; stack.append(i) }
-        }
-        for x in 0..<width { seed(x); seed((height - 1) * width + x) }
-        for y in 0..<height { seed(y * width); seed(y * width + width - 1) }
-        while let i = stack.popLast() {
-            let x = i % width, y = i / width
-            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                let nx = x + dx, ny = y + dy
-                guard nx >= 0, nx < width, ny >= 0, ny < height else { continue }
-                let j = ny * width + nx
-                if !seen[j], out[j] <= 127 { seen[j] = true; stack.append(j) }
+        var seen = [UInt8](repeating: 0, count: n)
+        var stack: [Int32] = []
+        stack.reserveCapacity(n)
+        seen.withUnsafeMutableBufferPointer { sp in
+            func seed(_ i: Int) {
+                if sp[i] == 0, out[i] <= 127 { sp[i] = 1; stack.append(Int32(i)) }
             }
-        }
-        for i in 0..<width * height where !seen[i] && out[i] < input[i] && input[i] > 127 {
-            out[i] = input[i]
+            for x in 0..<width { seed(x); seed((height - 1) * width + x) }
+            for y in 0..<height { seed(y * width); seed(y * width + width - 1) }
+            while let i32 = stack.popLast() {
+                let i = Int(i32)
+                let y = i / width
+                let x = i - y * width
+                if x > 0 {
+                    let j = i - 1
+                    if sp[j] == 0, out[j] <= 127 { sp[j] = 1; stack.append(Int32(j)) }
+                }
+                if x < width - 1 {
+                    let j = i + 1
+                    if sp[j] == 0, out[j] <= 127 { sp[j] = 1; stack.append(Int32(j)) }
+                }
+                if y > 0 {
+                    let j = i - width
+                    if sp[j] == 0, out[j] <= 127 { sp[j] = 1; stack.append(Int32(j)) }
+                }
+                if y < height - 1 {
+                    let j = i + width
+                    if sp[j] == 0, out[j] <= 127 { sp[j] = 1; stack.append(Int32(j)) }
+                }
+            }
+            for i in 0..<n where sp[i] == 0 && out[i] < input[i] && input[i] > 127 {
+                out[i] = input[i]
+            }
         }
     }
 }

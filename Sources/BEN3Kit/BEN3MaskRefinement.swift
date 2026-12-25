@@ -323,62 +323,81 @@ public final class BEN3MaskRefinementEditor: @unchecked Sendable {
         // An exact tie with the winner therefore lands in second-best
         // with secondBest == bestScore, so the margin check below still
         // rejects ties exactly as the old two-pass version did.
+        // Pointers are bound once for every candidate offset.
         var bestOffset: (Int, Int)?
         var bestScore = Double.infinity
         var secondBestScore = Double.infinity
         let radius = options.searchRadiusPixels
-        for dy in -radius...radius {
-            for dx in -radius...radius {
-                guard let score = patchScore(from: a, to: b, at: anchor, offset: (dx, dy)) else { continue }
-                if score < bestScore {
-                    secondBestScore = bestScore
-                    bestScore = score
-                    bestOffset = (dx, dy)
-                } else if score < secondBestScore {
-                    secondBestScore = score
+        return a.pixels.withUnsafeBytes { aRaw in
+            b.pixels.withUnsafeBytes { bRaw in
+                guard let aPtr = aRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                      let bPtr = bRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+                for dy in -radius...radius {
+                    for dx in -radius...radius {
+                        guard let score = patchScore(a: aPtr, b: bPtr,
+                                                    aWidth: a.width, aHeight: a.height,
+                                                    bWidth: b.width, bHeight: b.height,
+                                                    at: anchor, offset: (dx, dy)) else { continue }
+                        if score < bestScore {
+                            secondBestScore = bestScore
+                            bestScore = score
+                            bestOffset = (dx, dy)
+                        } else if score < secondBestScore {
+                            secondBestScore = score
+                        }
+                    }
                 }
+                guard let bestOffset,
+                      bestScore <= options.maxMeanDifference,
+                      secondBestScore > bestScore + 4 else { return nil }
+                return (dx: bestOffset.0, dy: bestOffset.1)
             }
         }
-        guard let bestOffset else { return nil }
-        guard bestScore <= options.maxMeanDifference,
-              secondBestScore > bestScore + 4 else { return nil }
-        return (dx: bestOffset.0, dy: bestOffset.1)
     }
 
     /// Mean absolute per-channel difference over the 5x5 patch
     /// (alpha weighted half). Samples with either source alpha
     /// below 8 are skipped; fewer than 9 valid samples yields
     /// nil so callers stop instead of guessing.
-    private func patchScore(from a: BEN3RGBAFrame, to b: BEN3RGBAFrame, at anchor: (x: Int, y: Int),
+    /// RGB differences are accumulated as exact `Int`s and the
+    /// alpha difference is halved once at the end: every partial
+    /// sum is an integer or a half-integer far below 2^53, so
+    /// `Double(diffRGB) + 0.5 * Double(diffA)` is bit-identical
+    /// to the per-pixel `Double` sum.
+    private func patchScore(a: UnsafePointer<UInt8>, b: UnsafePointer<UInt8>,
+                            aWidth: Int, aHeight: Int, bWidth: Int, bHeight: Int,
+                            at anchor: (x: Int, y: Int),
                             offset: (dx: Int, dy: Int)) -> Double? {
-        var total = 0.0
+        let half = Self.patchHalf
+        // Clamp the patch loops to both frames' bounds up front,
+        // instead of checking every pixel against 8 ranges.
+        // `dx` must keep `anchor.x + dx` in `[0, aWidth)` and
+        // `anchor.x + dx + offset.dx` in `[0, bWidth)` (same for y).
+        let xMin = max(-half, max(-anchor.x, -anchor.x - offset.dx))
+        let xMax = min(half, min(aWidth - 1 - anchor.x, bWidth - 1 - anchor.x - offset.dx))
+        let yMin = max(-half, max(-anchor.y, -anchor.y - offset.dy))
+        let yMax = min(half, min(aHeight - 1 - anchor.y, bHeight - 1 - anchor.y - offset.dy))
+        guard xMin <= xMax, yMin <= yMax else { return nil }
+        var diffA = 0
         var samples = 0
-        return a.pixels.withUnsafeBytes { aRaw in
-            b.pixels.withUnsafeBytes { bRaw in
-                guard let aPtr = aRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                      let bPtr = bRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
-                for dy in -Self.patchHalf...Self.patchHalf {
-                    for dx in -Self.patchHalf...Self.patchHalf {
-                        let ax = anchor.x + dx, ay = anchor.y + dy
-                        let bx = ax + offset.dx, by = ay + offset.dy
-                        guard ax >= 0, ax < a.width, ay >= 0, ay < a.height,
-                              bx >= 0, bx < b.width, by >= 0, by < b.height else { continue }
-                        let aBase = (ay * a.width + ax) << 2
-                        let bBase = (by * b.width + bx) << 2
-                        guard aPtr[aBase &+ 3] >= 8, bPtr[bBase &+ 3] >= 8 else { continue }
-                        var diff = 0.0
-                        diff += abs(Double(aPtr[aBase]) - Double(bPtr[bBase]))
-                        diff += abs(Double(aPtr[aBase &+ 1]) - Double(bPtr[bBase &+ 1]))
-                        diff += abs(Double(aPtr[aBase &+ 2]) - Double(bPtr[bBase &+ 2]))
-                        diff += 0.5 * abs(Double(aPtr[aBase &+ 3]) - Double(bPtr[bBase &+ 3]))
-                        total += diff
-                        samples += 1
-                    }
-                }
-                guard samples >= 9 else { return nil }
-                return total / Double(samples)
+        var diffRGB = 0
+        for dy in yMin...yMax {
+            let ay = anchor.y + dy
+            let aRow = (ay * aWidth) << 2
+            let bRow = ((ay + offset.dy) * bWidth) << 2
+            for dx in xMin...xMax {
+                let aBase = aRow + ((anchor.x + dx) << 2)
+                let bBase = bRow + ((anchor.x + dx + offset.dx) << 2)
+                guard a[aBase &+ 3] >= 8, b[bBase &+ 3] >= 8 else { continue }
+                diffRGB += abs(Int(a[aBase]) - Int(b[bBase]))
+                diffRGB += abs(Int(a[aBase &+ 1]) - Int(b[bBase &+ 1]))
+                diffRGB += abs(Int(a[aBase &+ 2]) - Int(b[bBase &+ 2]))
+                diffA += abs(Int(a[aBase &+ 3]) - Int(b[bBase &+ 3]))
+                samples += 1
             }
         }
+        guard samples >= 9 else { return nil }
+        return (Double(diffRGB) + 0.5 * Double(diffA)) / Double(samples)
     }
 
     private func sourceAlpha(_ source: BEN3RGBAFrame, x: Int, y: Int) -> UInt8 {
@@ -415,44 +434,78 @@ public final class BEN3MaskRefinementEditor: @unchecked Sendable {
         guard loX <= hiX, loY <= hiY else { return [] }
         let bboxW = hiX - loX + 1
         let bboxH = hiY - loY + 1
-        // Per-segment local scan: each segment only touches its own
-        // clamped bounding box, so work is O(S * segment bbox) rather
-        // than O(W * H * S). Bit-exact: minSq is a pure min over the
-        // same per-pixel distance computations, order-independent.
         var minSq = [Double](repeating: .infinity, count: bboxW * bboxH)
+        // Precompute each segment's clamped local box once, then
+        // compute each row of `minSq` from only the segments whose
+        // box contains that row. `minSq` is a pure min over the same
+        // per-pixel distance computations, so row order and segment
+        // order are irrelevant to the result. For large bboxes the
+        // rows are split across cores (each thread owns disjoint
+        // rows of `minSq`, hence no races and no shared state).
+        struct SegmentBox {
+            let a: (Double, Double)
+            let dx: Double, dy: Double, lenSq: Double
+            let loX: Int, hiX: Int, loY: Int, hiY: Int
+        }
+        var boxes: [SegmentBox] = []
+        boxes.reserveCapacity(segments.count)
         for (a, b) in segments {
-            let dx = b.0 - a.0, dy = b.1 - a.1
-            let lenSq = dx * dx + dy * dy
             let segLoX = max(loX, Int(min(a.0, b.0).rounded(.down) - radiusPx - 1))
             let segHiX = min(hiX, Int(max(a.0, b.0).rounded(.up) + radiusPx + 1))
             let segLoY = max(loY, Int(min(a.1, b.1).rounded(.down) - radiusPx - 1))
             let segHiY = min(hiY, Int(max(a.1, b.1).rounded(.up) + radiusPx + 1))
             guard segLoX <= segHiX, segLoY <= segHiY else { continue }
-            for y in segLoY...segHiY {
-                for x in segLoX...segHiX {
-                    let t = lenSq == 0 ? 0 : min(1, max(0, ((Double(x) + 0.5 - a.0) * dx + (Double(y) + 0.5 - a.1) * dy) / lenSq))
-                    let px = a.0 + t * dx - (Double(x) + 0.5), py = a.1 + t * dy - (Double(y) + 0.5)
-                    let localIdx = (y - loY) * bboxW + (x - loX)
+            boxes.append(SegmentBox(a: a, dx: b.0 - a.0, dy: b.1 - a.1,
+                                    lenSq: (b.0 - a.0) * (b.0 - a.0) + (b.1 - a.1) * (b.1 - a.1),
+                                    loX: segLoX, hiX: segHiX, loY: segLoY, hiY: segHiY))
+        }
+        func computeRow(_ y: Int, _ minPtr: UnsafeMutablePointer<Double>) {
+            let py0 = Double(y) + 0.5
+            let rowOff = (y - loY) * bboxW
+            for box in boxes where y >= box.loY && y <= box.hiY {
+                let dyTerm = (py0 - box.a.1) * box.dy
+                for x in box.loX...box.hiX {
+                    let cx = Double(x) + 0.5
+                    let t = box.lenSq == 0
+                        ? 0
+                        : min(1, max(0, ((cx - box.a.0) * box.dx + dyTerm) / box.lenSq))
+                    let px = box.a.0 + t * box.dx - cx
+                    let py = box.a.1 + t * box.dy - py0
                     let dSq = px * px + py * py
-                    if dSq < minSq[localIdx] { minSq[localIdx] = dSq }
+                    let localIdx = rowOff + (x - loX)
+                    if dSq < minPtr[localIdx] { minPtr[localIdx] = dSq }
                 }
+            }
+        }
+        minSq.withUnsafeMutableBufferPointer { buf in
+            guard let ptr = buf.baseAddress else { return }
+            if bboxW * bboxH * boxes.count >= 250_000 {
+                DispatchQueue.concurrentPerform(iterations: bboxH) { rowIndex in
+                    computeRow(loY + rowIndex, ptr)
+                }
+            } else {
+                for y in loY...hiY { computeRow(y, ptr) }
             }
         }
         // Emit in exact row-major (y, x) order, same as before.
         var out: [(index: Int, influence: Double)] = []
+        out.reserveCapacity(bboxW * bboxH / 4)
         let radiusSq = radiusPx * radiusPx
-        for y in loY...hiY {
-            for x in loX...hiX {
-                let localIdx = (y - loY) * bboxW + (x - loX)
-                let dSq = minSq[localIdx]
-                guard dSq <= radiusSq else { continue }
-                let d = dSq.squareRoot()
-                let influence: Double
-                if d <= core { influence = 1 }
-                else if falloff <= 0 { influence = 0 }
-                else { influence = 1 - (d - core) / falloff }
-                guard influence > 0 else { continue }
-                out.append((index: y * width + x, influence: influence))
+        minSq.withUnsafeBufferPointer { buf in
+            guard let ptr = buf.baseAddress else { return }
+            for y in loY...hiY {
+                let rowOff = (y - loY) * bboxW
+                for x in loX...hiX {
+                    let dSq = ptr[rowOff + (x - loX)]
+                    guard dSq <= radiusSq else { continue }
+                    let d = dSq.squareRoot()
+                    let influence: Double
+                    if d <= core { influence = 1 }
+                    else if falloff <= 0 { influence = 0 }
+                    else { influence = 1 - (d - core) / falloff }
+                    guard influence > 0 else { continue }
+                    out.append((index: y * width + x, influence: influence))
+                }
             }
         }
         return out
