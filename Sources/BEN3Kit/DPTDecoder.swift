@@ -455,19 +455,6 @@ final class DPTDecoder {
         let h256 = h64 * 4
         let maskSize = BEN3ModelSpec.inputSize * BEN3ModelSpec.inputSize
 
-        // Fine convs only; Tail convs are built after classification (below) so
-        // one-shot (`convCacheEnabled == false`) frames never hold both sets
-        // at once, and only the needed candidate head is built.
-        let (proj0, proj0Owned) = try preparer.makeConv(weightName: "seg_head.projects.0.weight", biasName: "seg_head.projects.0.bias")
-        let (resize0, resize0Owned) = try preparer.makeResizePixelShuffleConv(weightName: "seg_head.resize_layers.0.weight", stride: 4)
-        let resize0Bias = try preparer.makeFloatBuffer(name: "seg_head.resize_layers.0.bias", expected: 256)
-        let (layer1Rn, layer1RnOwned) = try preparer.makeConv(weightName: "seg_head.scratch.layer1_rn.weight", biasName: nil)
-        let (rcu1C1, rcu1C1Owned) = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet1.resConfUnit1.conv1", applyRelu: true)
-        let (rcu1C2, rcu1C2Owned) = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet1.resConfUnit1.conv2", applyRelu: false)
-        let (rcu2C1, rcu2C1Owned) = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet1.resConfUnit2.conv1", applyRelu: true)
-        let (rcu2C2, rcu2C2Owned) = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet1.resConfUnit2.conv2", applyRelu: false)
-        let (outConv1, outConv1Owned) = try preparer.makeConv(weightName: "seg_head.scratch.refinenet1.out_conv.weight", biasName: "seg_head.scratch.refinenet1.out_conv.bias")
-
         // Determine the heads to compute up front when the override is known.
         let knownHeads: [Int]?
         if let headOverride {
@@ -491,12 +478,22 @@ final class DPTDecoder {
         defer { MetalRuntime.purgeTextureIfStandalone(path1.texture) }
         // ---- Fine: strips into a full path1, in batches of 2 command buffers
         // so MPS's temporary heap retires per batch instead of accumulating
-        // across all 8 strips. The strip textures live inside this pool, so
-        // they are purged before the Tail allocates its own textures.
+        // across all 8 strips. Both the strip textures and Fine convs live
+        // inside this pool, so uncached Fine convs and strip textures are
+        // released before the Tail allocates its own convs and textures.
         // Masked channel sums are encoded in-loop (right after outConv1,
         // while tA still holds the strip) and skipped entirely when the
         // head is already known.
         try autoreleasepool {
+            let (proj0, proj0Owned) = try preparer.makeConv(weightName: "seg_head.projects.0.weight", biasName: "seg_head.projects.0.bias")
+            let (resize0, resize0Owned) = try preparer.makeResizePixelShuffleConv(weightName: "seg_head.resize_layers.0.weight", stride: 4)
+            let resize0Bias = try preparer.makeFloatBuffer(name: "seg_head.resize_layers.0.bias", expected: 256)
+            let (layer1Rn, layer1RnOwned) = try preparer.makeConv(weightName: "seg_head.scratch.layer1_rn.weight", biasName: nil)
+            let (rcu1C1, rcu1C1Owned) = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet1.resConfUnit1.conv1", applyRelu: true)
+            let (rcu1C2, rcu1C2Owned) = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet1.resConfUnit1.conv2", applyRelu: false)
+            let (rcu2C1, rcu2C1Owned) = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet1.resConfUnit2.conv1", applyRelu: true)
+            let (rcu2C2, rcu2C2Owned) = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet1.resConfUnit2.conv2", applyRelu: false)
+            let (outConv1, outConv1Owned) = try preparer.makeConv(weightName: "seg_head.scratch.refinenet1.out_conv.weight", biasName: "seg_head.scratch.refinenet1.out_conv.bias")
             let tF0 = try runtime.makeTextureImage(width: 64, height: h64, channels: 768)
             let tP0 = try runtime.makeTextureImage(width: 64, height: h64, channels: 256)
             let tPsIn = try runtime.makeTextureImage(width: 64, height: h64, channels: 4096)
@@ -504,6 +501,15 @@ final class DPTDecoder {
             let tB = try runtime.makeTextureImage(width: 256, height: h256, channels: 256)
             let tC = try runtime.makeTextureImage(width: 256, height: h256, channels: 256)
             defer {
+                preparer.release(proj0, owned: proj0Owned)
+                preparer.release(resize0, owned: resize0Owned)
+                MetalRuntime.purgeBufferIfStandalone(resize0Bias)
+                preparer.release(layer1Rn, owned: layer1RnOwned)
+                preparer.release(rcu1C1, owned: rcu1C1Owned)
+                preparer.release(rcu1C2, owned: rcu1C2Owned)
+                preparer.release(rcu2C1, owned: rcu2C1Owned)
+                preparer.release(rcu2C2, owned: rcu2C2Owned)
+                preparer.release(outConv1, owned: outConv1Owned)
                 MetalRuntime.purgeTextureIfStandalone(tF0.texture)
                 MetalRuntime.purgeTextureIfStandalone(tP0.texture)
                 MetalRuntime.purgeTextureIfStandalone(tPsIn.texture)
@@ -600,19 +606,6 @@ final class DPTDecoder {
         defer {
             for hc in head0Convs { preparer.release(hc.conv, owned: hc.owned) }
         }
-        if !preparer.cacheEnabled {
-            preparer.release(proj0, owned: proj0Owned)
-            preparer.release(resize0, owned: resize0Owned)
-            MetalRuntime.purgeBufferIfStandalone(resize0Bias)
-            preparer.release(layer1Rn, owned: layer1RnOwned)
-            preparer.release(rcu1C1, owned: rcu1C1Owned)
-            preparer.release(rcu1C2, owned: rcu1C2Owned)
-            preparer.release(rcu2C1, owned: rcu2C1Owned)
-            preparer.release(rcu2C2, owned: rcu2C2Owned)
-            preparer.release(outConv1, owned: outConv1Owned)
-        }
-        // When the classifier decided, the output buffer was allocated for a
-        // single head at index 0; map head -> output slot via tailHeads order.
 
         // ---- Tail: fine strips x 2 sub-strips, batched 2 sub-strips per
         // command buffer (see Fine above). head0Convs / head2Weights /

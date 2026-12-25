@@ -397,22 +397,19 @@ final class DINOv3Encoder {
         var committedCBs: [MTLCommandBuffer] = []
         var pendingLayerCB: MTLCommandBuffer?
         func commitPendingLayerCB(final: Bool = false) throws {
-            guard let cb = pendingLayerCB else { return }
-            cb.commit()
-            pendingLayerCB = nil
+            if let cb = pendingLayerCB {
+                cb.commit()
+                committedCBs.append(cb)
+                pendingLayerCB = nil
+            }
             if final {
-                cb.waitUntilCompleted()
+                committedCBs.last?.waitUntilCompleted()
                 for committed in committedCBs {
                     if let error = committed.error {
                         throw MetalRuntime.RuntimeError.gpuExecutionFailed(error.localizedDescription)
                     }
                 }
-                if let error = cb.error {
-                    throw MetalRuntime.RuntimeError.gpuExecutionFailed(error.localizedDescription)
-                }
                 committedCBs.removeAll(keepingCapacity: true)
-            } else {
-                committedCBs.append(cb)
             }
         }
         func zeroCopyVector(_ name: String) throws -> (buffer: MTLBuffer, offset: Int) {
