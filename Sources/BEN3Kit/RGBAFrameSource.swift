@@ -1,4 +1,5 @@
 import Accelerate
+import Darwin
 import Foundation
 
 /// One source frame for direct (file-free) BEN3 processing.
@@ -100,10 +101,21 @@ func allPixelsOpaque(_ pixels: Data) -> Bool {
             return false
         }
         let count = pixels.count
+        // 4x unroll with unaligned-safe loads: each UInt64 covers two pixels;
+        // the alpha bytes sit at offsets 3 and 7 of each word.
         let words = count >> 3
         var i = 0
+        while i + 4 <= words {
+            let w0 = UnsafeRawPointer(base.advanced(by: i << 3)).loadUnaligned(as: UInt64.self)
+            let w1 = UnsafeRawPointer(base.advanced(by: (i + 1) << 3)).loadUnaligned(as: UInt64.self)
+            let w2 = UnsafeRawPointer(base.advanced(by: (i + 2) << 3)).loadUnaligned(as: UInt64.self)
+            let w3 = UnsafeRawPointer(base.advanced(by: (i + 3) << 3)).loadUnaligned(as: UInt64.self)
+            let mask = (w0 & w1 & w2 & w3) & 0xFF00_0000_FF00_0000
+            if mask != 0xFF00_0000_FF00_0000 { return false }
+            i += 4
+        }
         while i < words {
-            let word = UnsafeRawPointer(base.advanced(by: i << 3)).assumingMemoryBound(to: UInt64.self)[0]
+            let word = UnsafeRawPointer(base.advanced(by: i << 3)).loadUnaligned(as: UInt64.self)
             if word & 0xFF00_0000_FF00_0000 != 0xFF00_0000_FF00_0000 {
                 return false
             }
@@ -127,7 +139,13 @@ func prepareModelInput(pixels: Data, width: Int, height: Int,
     if width == size, height == size {
         return PreparedRGBA8Image(size: size, rgba8: pixels)
     }
+    // Uninitialized allocation: vImageScale_ARGB8888 overwrites every output byte
+    // in both the opaque and premultiplied paths; fall back to zero-filled Data
+    // when malloc fails or the buffer is small.
     var out = Data(count: size * size * 4)
+    if size * size * 4 >= 65_536, let ptr = malloc(size * size * 4) {
+        out = Data(bytesNoCopy: ptr, count: size * size * 4, deallocator: .free)
+    }
     // Premultiply, resample at high quality, then unpremultiply.
     // vImageScale treats each channel independently, so scaling
     // straight RGBA would let transparent pixels drag neighbours

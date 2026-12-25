@@ -59,6 +59,10 @@ public enum ImagePreprocessor {
     public final class ImageSourceSession {
         let source: CGImageSource
         public let frameDelays: [Double]
+        /// Per-frame (width, height, orientation) — oriented dims, already validated
+        /// (positive, <= 100_000_000 px) — cached at init so session entry points
+        /// never re-query CGImageSourceCopyPropertiesAtIndex.
+        private let frameMetadatas: [(width: Int, height: Int, orientation: Int)]
 
         public init(path: String) throws {
             let inputURL = URL(fileURLWithPath: path).standardizedFileURL
@@ -78,7 +82,11 @@ public enum ImagePreprocessor {
                 throw PreprocessingError.tooManyFrames
             }
             self.source = source
-            self.frameDelays = (0..<frameCount).map { frameIndex in
+            var delays: [Double] = []
+            var metadatas: [(width: Int, height: Int, orientation: Int)] = []
+            delays.reserveCapacity(frameCount)
+            metadatas.reserveCapacity(frameCount)
+            for frameIndex in 0..<frameCount {
                 let properties = CGImageSourceCopyPropertiesAtIndex(source, frameIndex, nil) as? [CFString: Any]
                 let gifProps = properties?[kCGImagePropertyGIFDictionary] as? [CFString: Any]
                 let pngProps = properties?[kCGImagePropertyPNGDictionary] as? [CFString: Any]
@@ -87,33 +95,57 @@ public enum ImagePreprocessor {
                     ?? pngProps?[kCGImagePropertyAPNGUnclampedDelayTime] as? Double
                     ?? pngProps?[kCGImagePropertyAPNGDelayTime] as? Double
                     ?? 0.1
-                return min(max(delay, 0.02), 10.0)
+                delays.append(min(max(delay, 0.02), 10.0))
+                guard let width = properties?[kCGImagePropertyPixelWidth] as? Int,
+                      let height = properties?[kCGImagePropertyPixelHeight] as? Int,
+                      width > 0, height > 0 else {
+                    throw PreprocessingError.imageDimensionsUnavailable
+                }
+                let (pixelCount, overflow) = width.multipliedReportingOverflow(by: height)
+                guard !overflow, pixelCount <= 100_000_000 else {
+                    throw PreprocessingError.imageDimensionsTooLarge
+                }
+                let orientation = properties?[kCGImagePropertyOrientation] as? Int ?? 1
+                if orientation >= 5 && orientation <= 8 {
+                    metadatas.append((height, width, orientation))
+                } else {
+                    metadatas.append((width, height, orientation))
+                }
             }
+            self.frameDelays = delays
+            self.frameMetadatas = metadatas
         }
 
         public func prepare(frameIndex: Int = 0, size: Int = BEN3ModelSpec.inputSize) throws -> PreparedImage {
             try autoreleasepool {
-                try ImagePreprocessor.prepare(source: source, frameCount: frameDelays.count, frameIndex: frameIndex, size: size)
+                try ImagePreprocessor.prepare(session: self, frameIndex: frameIndex, size: size)
             }
         }
 
         public func prepareRGBA8(frameIndex: Int = 0, size: Int = BEN3ModelSpec.inputSize) throws -> PreparedRGBA8Image {
             try autoreleasepool {
-                try ImagePreprocessor.prepareRGBA8(source: source, frameCount: frameDelays.count, frameIndex: frameIndex, size: size)
+                try ImagePreprocessor.prepareRGBA8(session: self, frameIndex: frameIndex, size: size)
             }
         }
 
         /// Returns the EXIF-oriented pixel dimensions of the specified frame without decoding pixels.
         public func originalDimensions(frameIndex: Int = 0) throws -> (width: Int, height: Int) {
-            let meta = try ImagePreprocessor.orientedMetadata(source: source, frameCount: frameDelays.count, frameIndex: frameIndex)
+            let meta = try cachedMetadata(frameIndex: frameIndex)
             return (meta.width, meta.height)
         }
 
         /// Decodes the full native oriented RGBA8 pixels of a frame (no inference size cap) for compositing.
         public func decodeFullResolutionRGBA8(frameIndex: Int = 0) throws -> FullResolutionFrame {
             try autoreleasepool {
-                try ImagePreprocessor.decodeFullResolutionRGBA8(source: source, frameCount: frameDelays.count, frameIndex: frameIndex)
+                try ImagePreprocessor.decodeFullResolutionRGBA8(session: self, frameIndex: frameIndex)
             }
+        }
+
+        fileprivate func cachedMetadata(frameIndex: Int) throws -> (width: Int, height: Int, orientation: Int) {
+            guard frameIndex >= 0, frameIndex < frameMetadatas.count else {
+                throw PreprocessingError.frameIndexOutOfRange(frameIndex)
+            }
+            return frameMetadatas[frameIndex]
         }
     }
 
@@ -175,41 +207,29 @@ public enum ImagePreprocessor {
         return try session.prepareRGBA8(frameIndex: frameIndex, size: size)
     }
 
+    /// Session entry point: O(1) cached-metadata lookup (see `ImageSourceSession.init`).
     fileprivate static func orientedMetadata(
-        source: CGImageSource,
-        frameCount: Int,
+        session: ImageSourceSession,
         frameIndex: Int
     ) throws -> (width: Int, height: Int, orientation: Int) {
-        guard frameIndex >= 0, frameIndex < frameCount else {
-            throw PreprocessingError.frameIndexOutOfRange(frameIndex)
-        }
-        let properties = CGImageSourceCopyPropertiesAtIndex(source, frameIndex, nil) as? [CFString: Any]
-        guard let width = properties?[kCGImagePropertyPixelWidth] as? Int,
-              let height = properties?[kCGImagePropertyPixelHeight] as? Int,
-              width > 0, height > 0 else {
-            throw PreprocessingError.imageDimensionsUnavailable
-        }
-        let (pixelCount, overflow) = width.multipliedReportingOverflow(by: height)
-        guard !overflow, pixelCount <= 100_000_000 else {
-            throw PreprocessingError.imageDimensionsTooLarge
-        }
-        let orientation = properties?[kCGImagePropertyOrientation] as? Int ?? 1
-        if orientation >= 5 && orientation <= 8 {
-            return (height, width, orientation)
-        }
-        return (width, height, orientation)
+        try session.cachedMetadata(frameIndex: frameIndex)
     }
 
+    fileprivate static func decodeFullResolutionRGBA8(
+        session: ImageSourceSession,
+        frameIndex: Int
+    ) throws -> FullResolutionFrame {
+        let meta = try session.cachedMetadata(frameIndex: frameIndex)
+        return try decodeFullResolutionRGBA8(source: session.source, frameIndex: frameIndex, meta: meta)
+    }
 
     fileprivate static func decodeFullResolutionRGBA8(
         source: CGImageSource,
-        frameCount: Int,
-        frameIndex: Int
+        frameIndex: Int,
+        meta: (width: Int, height: Int, orientation: Int)
     ) throws -> FullResolutionFrame {
-        let meta = try orientedMetadata(source: source, frameCount: frameCount, frameIndex: frameIndex)
-        let image: CGImage?
+        var image: CGImage?
         if meta.orientation == 1 {
-            // Decode full frames directly when no EXIF rotation is needed so straight-alpha PNG/APNG/GIF
             // pixels avoid thumbnail premultiplication quantization.
             let options: [CFString: Any] = [
                 kCGImageSourceShouldCache: false,
@@ -248,7 +268,13 @@ public enum ImagePreprocessor {
         guard !rowOverflow, !byteOverflow, width > 0, height > 0, byteCount <= 400_000_000 else {
             throw PreprocessingError.imageDimensionsTooLarge
         }
+        // Uninitialized allocation for large buffers: both the vImage path and the
+        // CGContext fallback write every byte before returning (see decode below).
+        // Falls back to zero-filled Data when malloc fails or the buffer is small.
         var rgba = Data(count: byteCount)
+        if byteCount >= 65_536, let ptr = malloc(byteCount) {
+            rgba = Data(bytesNoCopy: ptr, count: byteCount, deallocator: .free)
+        }
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let decoded = withExtendedLifetime(colorSpace) {
             rgba.withUnsafeMutableBytes { dstRaw -> Bool in
@@ -301,9 +327,19 @@ public enum ImagePreprocessor {
     }
 
     fileprivate static func prepareRGBA8(
-        source: CGImageSource,
-        frameCount: Int,
+        session: ImageSourceSession,
         frameIndex: Int,
+        size: Int
+    ) throws -> PreparedRGBA8Image {
+        try prepareRGBA8(source: session.source, frameIndex: frameIndex,
+                         meta: try session.cachedMetadata(frameIndex: frameIndex),
+                         size: size)
+    }
+
+    fileprivate static func prepareRGBA8(
+        source: CGImageSource,
+        frameIndex: Int,
+        meta: (width: Int, height: Int, orientation: Int),
         size: Int
     ) throws -> PreparedRGBA8Image {
         // Preserve the original CLI's downsample-at-decode benefit
@@ -317,8 +353,6 @@ public enum ImagePreprocessor {
         // straight RGBA input. Sources at or below that bound
         // decode at full resolution, so their model input is
         // byte-identical to the direct path's.
-        let meta = try orientedMetadata(source: source, frameCount: frameCount,
-                                        frameIndex: frameIndex)
         if max(meta.width, meta.height) > 2 * size {
             let options: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -338,18 +372,17 @@ public enum ImagePreprocessor {
             return try prepareModelInput(pixels: rgba, width: image.width, height: image.height, size: size)
         }
         let decoded = try decodeFullResolutionRGBA8(
-            source: source, frameCount: frameCount, frameIndex: frameIndex)
+            source: source, frameIndex: frameIndex, meta: meta)
         return try prepareModelInput(pixels: decoded.rgba8, width: decoded.width,
                                     height: decoded.height, size: size)
     }
 
     fileprivate static func prepare(
-        source: CGImageSource,
-        frameCount: Int,
+        session: ImageSourceSession,
         frameIndex: Int,
         size: Int
     ) throws -> PreparedImage {
-        let preparedRGBA = try prepareRGBA8(source: source, frameCount: frameCount, frameIndex: frameIndex, size: size)
+        let preparedRGBA = try prepareRGBA8(session: session, frameIndex: frameIndex, size: size)
         let targetPixelCount = size * size
 
         let planar = [Float](unsafeUninitializedCapacity: targetPixelCount * 3) { buffer, initializedCount in
@@ -368,11 +401,27 @@ public enum ImagePreprocessor {
                                   let rL = rTable.baseAddress,
                                   let gL = gTable.baseAddress,
                                   let bL = bTable.baseAddress else { return }
-                            for pixel in 0..<targetPixelCount {
-                                let base = pixel << 2
-                                rPlane[pixel] = rL[Int(src[base])]
-                                gPlane[pixel] = gL[Int(src[base &+ 1])]
-                                bPlane[pixel] = bL[Int(src[base &+ 2])]
+                            if size >= 256 {
+                                // Row-parallel: each iteration writes disjoint rows of
+                                // all three planes, so the result is bit-identical to
+                                // the scalar loop (same LUT lookups, same order per pixel).
+                                DispatchQueue.concurrentPerform(iterations: size) { y in
+                                    let rowStart = y * size
+                                    for x in 0..<size {
+                                        let pixel = rowStart + x
+                                        let base = pixel << 2
+                                        rPlane[pixel] = rL[Int(src[base])]
+                                        gPlane[pixel] = gL[Int(src[base &+ 1])]
+                                        bPlane[pixel] = bL[Int(src[base &+ 2])]
+                                    }
+                                }
+                            } else {
+                                for pixel in 0..<targetPixelCount {
+                                    let base = pixel << 2
+                                    rPlane[pixel] = rL[Int(src[base])]
+                                    gPlane[pixel] = gL[Int(src[base &+ 1])]
+                                    bPlane[pixel] = bL[Int(src[base &+ 2])]
+                                }
                             }
                         }
                     }

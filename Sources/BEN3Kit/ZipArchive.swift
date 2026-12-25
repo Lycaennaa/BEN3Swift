@@ -248,10 +248,10 @@ final class ZipArchive {
             throw ZipError.invalidArchive("invalid compressed bounds for \(entry.name)")
         }
 
-        let chunkSize = 64 * 1024
+        let chunkSize = entry.uncompressedSize > 64 * 1024 ? 256 * 1024 : 64 * 1024
         var scratch = [UInt8](repeating: 0, count: chunkSize)
         var output = Data()
-        output.reserveCapacity(min(entry.uncompressedSize, chunkSize))
+        output.reserveCapacity(min(entry.uncompressedSize, max(4 * 1024 * 1024, chunkSize)))
         let srcPtr = mappedBaseAddress.advanced(by: entry.dataOffset).assumingMemoryBound(to: UInt8.self)
 
         let runningCRC: uLong = try scratch.withUnsafeMutableBufferPointer { buf in

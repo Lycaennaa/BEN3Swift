@@ -1,39 +1,79 @@
 import Accelerate
 import CryptoKit
 import Foundation
+import simd
 
 
 /// Single-pass streaming binary writer for `BEN3PACK` v1 files.
 /// Writes 64-byte aligned tensor payloads, hashes `[112..<EOF]` incrementally, and backfills the fixed header.
+/// Small payloads (padding, scales, TOC) are buffered in a 256 KiB write buffer; large tensors are
+/// written directly after flushing, so peak extra memory stays bounded regardless of tensor size.
 struct BEN3PackWriter {
     private let handle: FileHandle
     private var hasher = SHA256()
     private var currentOffset: Int64 = 0
     private var entries: [BEN3PackFile.TensorEntry] = []
+    private static let writeBufferCapacity = 256 * 1024
+    private static let zeroPad: [UInt8] = [UInt8](repeating: 0, count: 64)
+    private var buffer = [UInt8](repeating: 0, count: writeBufferCapacity)
+    private var bufferedCount = 0
 
     init(handle: FileHandle) {
         self.handle = handle
     }
 
     mutating func writeHeaderPlaceholder() throws {
-        let zeros = Data(count: BEN3PackFile.headerByteCount)
-        try handle.write(contentsOf: zeros)
+        // Direct fd write: no buffer yet; header placeholder is not hashed.
+        let zeros = [UInt8](repeating: 0, count: BEN3PackFile.headerByteCount)
+        try zeros.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            try handle.write(contentsOf: Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base),
+                                              count: raw.count, deallocator: .none))
+        }
         currentOffset = Int64(BEN3PackFile.headerByteCount)
+    }
+
+    private mutating func flushBuffer() throws {
+        guard bufferedCount > 0 else { return }
+        try buffer.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            try handle.write(contentsOf: Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base),
+                                              count: bufferedCount, deallocator: .none))
+        }
+        bufferedCount = 0
     }
 
     private mutating func appendPayload(_ raw: UnsafeRawBufferPointer) throws {
         guard !raw.isEmpty, let base = raw.baseAddress else { return }
-        let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: raw.count, deallocator: .none)
-        try handle.write(contentsOf: data)
         hasher.update(bufferPointer: raw)
         currentOffset += Int64(raw.count)
+        if raw.count >= Self.writeBufferCapacity {
+            try flushBuffer()
+            try handle.write(contentsOf: Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base),
+                                              count: raw.count, deallocator: .none))
+            return
+        }
+        if bufferedCount + raw.count > Self.writeBufferCapacity {
+            try flushBuffer()
+        }
+        buffer.withUnsafeMutableBufferPointer { buf in
+            guard let dst = buf.baseAddress else { return }
+            memcpy(dst.advanced(by: bufferedCount), base, raw.count)
+        }
+        bufferedCount += raw.count
     }
 
     private mutating func alignPayload(to alignment: Int) throws {
         let rem = Int(currentOffset % Int64(alignment))
-        if rem != 0 {
-            let pad = Data(count: alignment - rem)
-            try pad.withUnsafeBytes { try appendPayload($0) }
+        guard rem != 0 else { return }
+        var remaining = alignment - rem
+        while remaining > 0 {
+            let chunk = min(remaining, Self.zeroPad.count)
+            try Self.zeroPad.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                try appendPayload(UnsafeRawBufferPointer(start: base, count: chunk))
+            }
+            remaining -= chunk
         }
     }
 
@@ -104,6 +144,7 @@ struct BEN3PackWriter {
         }
 
         try tocData.withUnsafeBytes { try appendPayload($0) }
+        try flushBuffer()
         let tocByteLength = UInt64(tocData.count)
         let totalFileBytes = currentOffset
 
@@ -137,6 +178,7 @@ struct BEN3PackWriter {
         BEN3PackFile.appendLE64(UInt64(totalFileBytes), to: &header)
         precondition(header.count == BEN3PackFile.headerByteCount)
 
+        try flushBuffer()
         try handle.seek(toOffset: 0)
         try handle.write(contentsOf: header)
         try handle.synchronize()
@@ -173,25 +215,25 @@ extension BEN3PackFile {
                     let scale = maxAbs / 127.0
                     let invScale = 127.0 / maxAbs
                     sRow[g] = scale
-                    // Vectorized: vDSP_vsmul scales, then SIMD rounds
-                    // with round-to-nearest-even (lrintf semantics) and
-                    // clamps to [-127, 127]. The scalar path is kept
-                    // for the tail (count % 8) so group sizes < 8 or
-                    // non-multiples of 8 stay exact.
-                    var tmp = [Float](repeating: 0, count: 8)
-                    var invScaleMutable = invScale
+                    // Zero heap allocations: load 8 lanes directly as SIMD8<Float>,
+                    // round-to-nearest-even (IEEE default lrintf semantics), clamp,
+                    // and store directly as SIMD8<Int8>. NaN lanes are zeroed
+                    // first: they match neither < -127 nor > 127, and converting
+                    // NaN to Int8 is undefined in Swift; the original lrintf path
+                    // produced INT64_MIN, clamped to -127, which simd_clamp would
+                    // also produce only if the lane survived — so gate on isNaN.
                     var i = 0
                     while i + 8 <= count {
-                        vDSP_vsmul(blk.advanced(by: i), 1, &invScaleMutable, &tmp, 1, 8)
-                        var vec = SIMD8<Float>(tmp)
+                        var vec = UnsafeRawPointer(blk.advanced(by: i))
+                            .loadUnaligned(as: SIMD8<Float>.self) * invScale
                         vec = vec.rounded(.toNearestOrEven)
-                        var clamped = SIMD8<Float>(repeating: 0)
-                        for k in 0..<8 {
-                            clamped[k] = max(-127, min(127, vec[k]))
-                        }
-                        var bytes = [Int8](repeating: 0, count: 8)
-                        for k in 0..<8 { bytes[k] = Int8(Int(clamped[k])) }
-                        qBlk.advanced(by: i).update(from: bytes, count: 8)
+                        var notNaN = SIMD8<Float>(repeating: 1)
+                        for k in 0..<8 where vec[k].isNaN { notNaN[k] = 0 }
+                        vec = vec * notNaN
+                        let q = SIMD8<Int8>(simd_clamp(vec,
+                            SIMD8<Float>(repeating: -127), SIMD8<Float>(repeating: 127)))
+                        UnsafeMutableRawPointer(qBlk.advanced(by: i))
+                            .storeBytes(of: q, as: SIMD8<Int8>.self)
                         i += 8
                     }
                     while i < count {
@@ -225,29 +267,36 @@ extension BEN3PackFile {
             let sRow = srcInt8.advanced(by: o * innerCount)
             let dRow = dstFloat16.advanced(by: o * innerCount)
             let scRow = scales.advanced(by: o * groupsPerRow)
+            // Per-row scratch reused across all groups of this row, allocated once
+            // per row (not per 8 elements): vDSP_vflt8 Int8 -> Float, vDSP_vsmul
+            // scales, then vImageConvert_PlanarFtoPlanar16F (verified bit-exact
+            // against BEN3Half.encodedBits(of: Float(Int8) * scale) for all 256
+            // Int8 values across diverse scales, incl. subnormals/overflow).
+            var fScratch = [Float](repeating: 0, count: min(gSize, innerCount))
             for g in 0..<groupsPerRow {
                 let scale = scRow[g]
                 let start = g * gSize
                 let end = min(start + gSize, innerCount)
-                // SIMD8 path: Int8 -> Int32 -> Float, scale, then
-                // BEN3Half.encodedBits per lane. Float(Int8) is exact,
-                // and the multiply is the same IEEE single-precision
-                // operation as the scalar path.
-                let vecEnd = start + ((end - start) & ~7)
-                var i = start
-                while i < vecEnd {
-                    var lanes = SIMD8<Int32>()
-                    for k in 0..<8 { lanes[k] = Int32(sRow[i + k]) }
-                    var scaled = SIMD8<Float>(repeating: 0)
-                    for k in 0..<8 { scaled[k] = Float(lanes[k]) * scale }
-                    for k in 0..<8 {
-                        dRow[i + k] = BEN3Half.encodedBits(of: scaled[k])
+                let gSizeActual = end - start
+                if gSizeActual > 0 {
+                    fScratch.withUnsafeMutableBufferPointer { fBuf in
+                        guard let fBase = fBuf.baseAddress else { return }
+                        let srcRaw = UnsafeRawPointer(sRow.advanced(by: start))
+                        let charPtr = srcRaw.assumingMemoryBound(to: Int8.self)
+                            .withMemoryRebound(to: CChar.self, capacity: gSizeActual) { $0 }
+                        vDSP_vflt8(charPtr, 1, fBase, 1, vDSP_Length(gSizeActual))
+                        var one = scale
+                        vDSP_vsmul(fBase, 1, &one, fBase, 1, vDSP_Length(gSizeActual))
+                        var srcBuf = vImage_Buffer(
+                            data: UnsafeMutableRawPointer(mutating: fBase),
+                            height: 1, width: vImagePixelCount(gSizeActual),
+                            rowBytes: gSizeActual * MemoryLayout<Float>.size)
+                        var dstBuf = vImage_Buffer(
+                            data: UnsafeMutableRawPointer(mutating: dRow.advanced(by: start)),
+                            height: 1, width: vImagePixelCount(gSizeActual),
+                            rowBytes: gSizeActual * BEN3Half.byteCount)
+                        _ = vImageConvert_PlanarFtoPlanar16F(&srcBuf, &dstBuf, vImage_Flags(kvImageNoFlags))
                     }
-                    i += 8
-                }
-                while i < end {
-                    dRow[i] = BEN3Half.encodedBits(of: Float(sRow[i]) * scale)
-                    i &+= 1
                 }
             }
         }

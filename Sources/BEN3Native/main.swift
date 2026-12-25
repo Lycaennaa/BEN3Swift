@@ -662,54 +662,62 @@ struct BEN3Native {
         ])
 
         let decoder = JSONDecoder()
+        // One autoreleasepool per request so transient Foundation / CoreGraphics /
+        // ImageIO / Metal autoreleased objects drain after every request instead
+        // of accumulating in the main-thread root pool for the daemon's lifetime.
         while let line = readLine() {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty { continue }
-            guard let data = trimmed.data(using: .utf8) else {
-                emitJSON(["ok": false, "error": "Invalid UTF-8 request."])
-                continue
-            }
-            let req: ServeRequest
-            do {
-                req = try decoder.decode(ServeRequest.self, from: data)
-            } catch {
-                emitJSON(["ok": false, "error": "Malformed JSON request: \(error.localizedDescription)"])
-                continue
-            }
-
-            if req.command?.lowercased() == "quit" {
-                emitJSON(["ok": true, "quit": true])
-                return
-            }
-
-            guard let input = req.input, let output = req.output, !input.isEmpty, !output.isEmpty else {
-                emitJSON(["ok": false, "error": "Request requires non-empty 'input' and 'output' paths."])
-                continue
-            }
-            do {
-                let mode = try resolveServeMode(req)
-                let result = try engine.process(inputPath: input, outputPath: output, mode: mode,
-                                               temporalConsistency: req.temporalConsistency ?? false,
-                                               tightHead: req.tightHead ?? false,
-                                               headOverride: req.headOverride,
-                                               backgroundCleanup: req.backgroundCleanup ?? false)
-                let modeLabel: String
-                switch result.mode {
-                case .mask: modeLabel = "mask"
-                case .cutout(let bg, _): modeLabel = (bg == nil) ? "cutout-rgba" : "cutout-solid"
+            var shouldQuit = false
+            autoreleasepool {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty { return }
+                guard let data = trimmed.data(using: .utf8) else {
+                    emitJSON(["ok": false, "error": "Invalid UTF-8 request."])
+                    return
                 }
-                emitJSON([
-                    "ok": true,
-                    "output": result.outputPath,
-                    "frames": result.frameCount,
-                    "width": result.width,
-                    "height": result.height,
-                    "mode": modeLabel,
-                    "elapsedSeconds": (result.elapsedSeconds * 1000.0).rounded() / 1000.0
-                ])
-            } catch {
-                emitJSON(["ok": false, "error": "\(error)"])
+                let req: ServeRequest
+                do {
+                    req = try decoder.decode(ServeRequest.self, from: data)
+                } catch {
+                    emitJSON(["ok": false, "error": "Malformed JSON request: \(error.localizedDescription)"])
+                    return
+                }
+
+                if req.command?.lowercased() == "quit" {
+                    emitJSON(["ok": true, "quit": true])
+                    shouldQuit = true
+                    return
+                }
+
+                guard let input = req.input, let output = req.output, !input.isEmpty, !output.isEmpty else {
+                    emitJSON(["ok": false, "error": "Request requires non-empty 'input' and 'output' paths."])
+                    return
+                }
+                do {
+                    let mode = try resolveServeMode(req)
+                    let result = try engine.process(inputPath: input, outputPath: output, mode: mode,
+                                                   temporalConsistency: req.temporalConsistency ?? false,
+                                                   tightHead: req.tightHead ?? false,
+                                                   headOverride: req.headOverride,
+                                                   backgroundCleanup: req.backgroundCleanup ?? false)
+                    let modeLabel: String
+                    switch result.mode {
+                    case .mask: modeLabel = "mask"
+                    case .cutout(let bg, _): modeLabel = (bg == nil) ? "cutout-rgba" : "cutout-solid"
+                    }
+                    emitJSON([
+                        "ok": true,
+                        "output": result.outputPath,
+                        "frames": result.frameCount,
+                        "width": result.width,
+                        "height": result.height,
+                        "mode": modeLabel,
+                        "elapsedSeconds": (result.elapsedSeconds * 1000.0).rounded() / 1000.0
+                    ])
+                } catch {
+                    emitJSON(["ok": false, "error": "\(error)"])
+                }
             }
+            if shouldQuit { return }
         }
     }
 
