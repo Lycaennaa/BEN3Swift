@@ -103,8 +103,8 @@ enum FrameOutputPipeline {
                       let d = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
                 for i in 0..<gray.count {
                     let v = s[i]
-                    let o = i << 2
-                    d[o] = v; d[o &+ 1] = v; d[o &+ 2] = v; d[o &+ 3] = 255
+                    let word = UInt32(v) | (UInt32(v) << 8) | (UInt32(v) << 16) | 0xFF00_0000
+                    UnsafeMutableRawPointer(mutating: d.advanced(by: i << 2)).assumingMemoryBound(to: UInt32.self)[0] = word
                 }
             }
         }
@@ -153,16 +153,19 @@ enum FrameOutputPipeline {
               Double(spikeScore) / Double(current.count) >= 48.0 else {
             return current
         }
-        var corrected = Data(capacity: current.count)
+        var corrected = Data(count: current.count)
         current.withUnsafeBytes { cur in
             previous.withUnsafeBytes { prev in
                 next.withUnsafeBytes { nxt in
-                    let c = cur.baseAddress!.assumingMemoryBound(to: UInt8.self)
-                    let p = prev.baseAddress!.assumingMemoryBound(to: UInt8.self)
-                    let n = nxt.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                    guard let c = cur.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                          let p = prev.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                          let n = nxt.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                          let dst = corrected.withUnsafeMutableBytes({ $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }) else {
+                        return
+                    }
                     for i in 0..<current.count {
                         // Blend halfway toward the mean of the two neighbor masks.
-                        corrected.append(UInt8((UInt16(c[i]) * 2 + UInt16(p[i]) + UInt16(n[i])) >> 2))
+                        dst[i] = UInt8((UInt16(c[i]) * 2 + UInt16(p[i]) + UInt16(n[i])) >> 2)
                     }
                 }
             }

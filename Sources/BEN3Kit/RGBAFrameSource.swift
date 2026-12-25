@@ -91,6 +91,33 @@ public enum BEN3FrameValidation {
 /// point `(x, y)` in source space (top-left origin, `y` down)
 /// therefore maps to model-space pixel `(Int(x * size),
 /// Int(y * size))` with no offset.
+/// Scans RGBA8 bytes for full opacity (`alpha == 255` for every
+/// pixel). Vectorized on little-endian: each 8-byte word covers
+/// two pixels; `0xFF00_0000_FF00_0000` masks the two alpha bytes.
+func allPixelsOpaque(_ pixels: Data) -> Bool {
+    pixels.withUnsafeBytes { raw in
+        guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+            return false
+        }
+        let count = pixels.count
+        let words = count >> 3
+        var i = 0
+        while i < words {
+            let word = UnsafeRawPointer(base.advanced(by: i << 3)).assumingMemoryBound(to: UInt64.self)[0]
+            if word & 0xFF00_0000_FF00_0000 != 0xFF00_0000_FF00_0000 {
+                return false
+            }
+            i += 1
+        }
+        var j = words << 3
+        while j < count {
+            if base[j &+ 3] != 255 { return false }
+            j &+= 4
+        }
+        return true
+    }
+}
+
 func prepareModelInput(pixels: Data, width: Int, height: Int,
                        size: Int = BEN3ModelSpec.inputSize) throws -> PreparedRGBA8Image {
     guard width > 0, height > 0, size > 0, size <= 4096,
@@ -108,27 +135,64 @@ func prepareModelInput(pixels: Data, width: Int, height: Int,
     // and unpremultiply restores straight alpha. One Accelerate
     // call handles both down- and upscales, so a small source
     // upscaled to 1024 gets interpolated gradients, not blocks.
-    let error: vImage_Error = {
-        var srcBytes = pixels
-        return srcBytes.withUnsafeMutableBytes { srcRaw in
+    if allPixelsOpaque(pixels) {
+        // Opaque fast-path: premultiply is a no-op on alpha-255
+        // pixels and unpremultiply restores alpha 255, so scaling
+        // straight RGBA from the read-only source is bit-identical
+        // (verified by CPUOptimizationParityTests across sizes and
+        // aspect ratios, including Lanczos ringing on constant 255).
+        let error: vImage_Error = pixels.withUnsafeBytes { srcRaw in
             out.withUnsafeMutableBytes { dstRaw in
                 guard let srcBase = srcRaw.baseAddress, let dstBase = dstRaw.baseAddress else {
+                    return kvImageMemoryAllocationError
+                }
+                var src = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: srcBase),
+                                        height: vImagePixelCount(height),
+                                        width: vImagePixelCount(width), rowBytes: width * 4)
+                var dst = vImage_Buffer(data: dstBase, height: vImagePixelCount(size),
+                                        width: vImagePixelCount(size), rowBytes: size * 4)
+                return vImageScale_ARGB8888(&src, &dst, nil,
+                                            vImage_Flags(kvImageHighQualityResampling))
+            }
+        }
+        guard error == kvImageNoError else {
+            throw ImagePreprocessor.PreprocessingError.resizeFailed(Int(error))
+        }
+        return PreparedRGBA8Image(size: size, rgba8: out)
+    }
+    let error: vImage_Error = {
+        // Premultiplied scratch via a transient page buffer so its
+        // pages return to the kernel immediately, instead of a CoW
+        // `var srcBytes = pixels` copy lingering in the malloc cache.
+        do {
+        return try MetalRuntime.withTransientPageBuffer(count: byteCount) { srcBase in
+            pixels.withUnsafeBytes { srcRaw in
+                guard let srcPtr = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                    return
+                }
+                memcpy(srcBase, srcPtr, byteCount)
+            }
+            return out.withUnsafeMutableBytes { dstRaw in
+                guard let dstBase = dstRaw.baseAddress else {
                     return kvImageMemoryAllocationError
                 }
                 var src = vImage_Buffer(data: srcBase, height: vImagePixelCount(height),
                                         width: vImagePixelCount(width), rowBytes: width * 4)
                 var dst = vImage_Buffer(data: dstBase, height: vImagePixelCount(size),
                                         width: vImagePixelCount(size), rowBytes: size * 4)
-            if vImagePremultiplyData_RGBA8888(&src, &src, vImage_Flags(kvImageNoFlags)) != kvImageNoError {
-                return kvImageMemoryAllocationError
+                if vImagePremultiplyData_RGBA8888(&src, &src, vImage_Flags(kvImageNoFlags)) != kvImageNoError {
+                    return kvImageMemoryAllocationError
+                }
+                let scaled = vImageScale_ARGB8888(&src, &dst, nil,
+                                                  vImage_Flags(kvImageHighQualityResampling))
+                guard scaled == kvImageNoError else { return scaled }
+                // Unpremultiply in place: src/dst alias is legal here.
+                return vImageUnpremultiplyData_RGBA8888(&dst, &dst, vImage_Flags(kvImageNoFlags))
             }
-            let scaled = vImageScale_ARGB8888(&src, &dst, nil,
-                                              vImage_Flags(kvImageHighQualityResampling))
-            guard scaled == kvImageNoError else { return scaled }
-            // Unpremultiply in place: src/dst alias is legal here.
-            return vImageUnpremultiplyData_RGBA8888(&dst, &dst, vImage_Flags(kvImageNoFlags))
         }
-    }
+        } catch {
+            return kvImageMemoryAllocationError
+        }
     }()
     guard error == kvImageNoError else {
         throw ImagePreprocessor.PreprocessingError.resizeFailed(Int(error))

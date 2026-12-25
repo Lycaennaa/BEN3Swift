@@ -148,18 +148,27 @@ enum BEN3GuidanceScorer {
     /// Fraction of the mask's mass inside the region, scaled to
     /// [-0.25, 0.25] so it can break near-ties but never override
     /// a point vote.
-    private static func regionMassBonus(_ mask: Data, region: BEN3NormalizedRect, side: Int) -> Double {
-        var inside = 0.0, total = 0.0
+    static func regionMassBonus(_ mask: Data, region: BEN3NormalizedRect, side: Int) -> Double {
         let x0 = Int(region.x * Double(side)), x1 = min(side, max(x0 + 1, Int((region.x + region.width) * Double(side))))
         let y0 = Int(region.y * Double(side)), y1 = min(side, max(y0 + 1, Int((region.y + region.height) * Double(side))))
-        for y in 0..<side {
-            for x in 0..<side {
-                let v = Double(mask[y * side + x])
-                total += v
-                if x >= x0 && x < x1 && y >= y0 && y < y1 { inside += v }
+        // Integer accumulators: the sums are exact regardless of loop
+        // order, so the Double conversion at the end is bit-identical
+        // to accumulating `Double(v)` in row-major order (every partial
+        // sum stays far below 2^53, so no rounding ever occurs).
+        var inside: UInt64 = 0
+        var total: UInt64 = 0
+        mask.withUnsafeBytes { raw in
+            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for y in 0..<side {
+                let row = y * side
+                for x in 0..<side { total &+= UInt64(ptr[row + x]) }
+            }
+            for y in y0..<y1 {
+                let row = y * side
+                for x in x0..<x1 { inside &+= UInt64(ptr[row + x]) }
             }
         }
         guard total > 0 else { return 0 }
-        return (inside / total - 0.5) * 0.5
+        return (Double(inside) / Double(total) - 0.5) * 0.5
     }
 }

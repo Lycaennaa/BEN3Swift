@@ -173,9 +173,31 @@ extension BEN3PackFile {
                     let scale = maxAbs / 127.0
                     let invScale = 127.0 / maxAbs
                     sRow[g] = scale
-                    for i in 0..<count {
+                    // Vectorized: vDSP_vsmul scales, then SIMD rounds
+                    // with round-to-nearest-even (lrintf semantics) and
+                    // clamps to [-127, 127]. The scalar path is kept
+                    // for the tail (count % 8) so group sizes < 8 or
+                    // non-multiples of 8 stay exact.
+                    var tmp = [Float](repeating: 0, count: 8)
+                    var invScaleMutable = invScale
+                    var i = 0
+                    while i + 8 <= count {
+                        vDSP_vsmul(blk.advanced(by: i), 1, &invScaleMutable, &tmp, 1, 8)
+                        var vec = SIMD8<Float>(tmp)
+                        vec = vec.rounded(.toNearestOrEven)
+                        var clamped = SIMD8<Float>(repeating: 0)
+                        for k in 0..<8 {
+                            clamped[k] = max(-127, min(127, vec[k]))
+                        }
+                        var bytes = [Int8](repeating: 0, count: 8)
+                        for k in 0..<8 { bytes[k] = Int8(Int(clamped[k])) }
+                        qBlk.advanced(by: i).update(from: bytes, count: 8)
+                        i += 8
+                    }
+                    while i < count {
                         let v = lrintf(blk[i] * invScale)
                         qBlk[i] = Int8(max(-127, min(127, v)))
+                        i += 1
                     }
                 } else {
                     sRow[g] = 0
@@ -207,14 +229,21 @@ extension BEN3PackFile {
                 let scale = scRow[g]
                 let start = g * gSize
                 let end = min(start + gSize, innerCount)
-                let vecEnd = start + ((end - start) & ~3)
+                // SIMD8 path: Int8 -> Int32 -> Float, scale, then
+                // BEN3Half.encodedBits per lane. Float(Int8) is exact,
+                // and the multiply is the same IEEE single-precision
+                // operation as the scalar path.
+                let vecEnd = start + ((end - start) & ~7)
                 var i = start
                 while i < vecEnd {
-                    dRow[i] = BEN3Half.encodedBits(of: Float(sRow[i]) * scale)
-                    dRow[i &+ 1] = BEN3Half.encodedBits(of: Float(sRow[i &+ 1]) * scale)
-                    dRow[i &+ 2] = BEN3Half.encodedBits(of: Float(sRow[i &+ 2]) * scale)
-                    dRow[i &+ 3] = BEN3Half.encodedBits(of: Float(sRow[i &+ 3]) * scale)
-                    i &+= 4
+                    var lanes = SIMD8<Int32>()
+                    for k in 0..<8 { lanes[k] = Int32(sRow[i + k]) }
+                    var scaled = SIMD8<Float>(repeating: 0)
+                    for k in 0..<8 { scaled[k] = Float(lanes[k]) * scale }
+                    for k in 0..<8 {
+                        dRow[i + k] = BEN3Half.encodedBits(of: scaled[k])
+                    }
+                    i += 8
                 }
                 while i < end {
                     dRow[i] = BEN3Half.encodedBits(of: Float(sRow[i]) * scale)
@@ -246,7 +275,23 @@ extension BEN3PackFile {
                 let scale = scRow[g]
                 let start = g * gSize
                 let end = min(start + gSize, innerCount)
-                for i in start..<end {
+                // vDSP_vflt8 converts Int8 -> Float exactly (values
+                // in [-128, 127] are all representable), then vDSP_vsmul
+                // applies the same single-precision multiply as the
+                // scalar path. Tail (< 8 elements) uses the scalar loop.
+                let vecEnd = start + ((end - start) & ~7)
+                if vecEnd > start {
+                    // vDSP_vflt8 expects `const char*` (Int8 layout is identical).
+                    let srcRaw = UnsafeRawPointer(sRow.advanced(by: start))
+                    let charPtr = srcRaw.assumingMemoryBound(to: Int8.self)
+                        .withMemoryRebound(to: CChar.self, capacity: vecEnd - start) { $0 }
+                    vDSP_vflt8(charPtr, 1, dRow.advanced(by: start), 1,
+                               vDSP_Length(vecEnd - start))
+                    var one = scale
+                    vDSP_vsmul(dRow.advanced(by: start), 1, &one, dRow.advanced(by: start), 1,
+                               vDSP_Length(vecEnd - start))
+                }
+                for i in vecEnd..<end {
                     dRow[i] = Float(sRow[i]) * scale
                 }
             }

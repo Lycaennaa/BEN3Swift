@@ -1,5 +1,6 @@
 import Compression
 import Foundation
+import zlib
 
 /// Pure-Swift streaming APNG encoder (`O(1)` memory for any frame count) supporting
 /// lossless 32-bit RGBA (smooth 8-bit alpha), 24-bit RGB, and 8-bit grayscale animations.
@@ -58,14 +59,6 @@ public final class StreamingAPNGWriter {
 
     private static let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
     private static let acTLOffset: UInt64 = 8 + 25 // PNG signature (8) + IHDR chunk (25)
-    private static let crcTable: [UInt32] = (0..<256).map { idx in
-        var c = UInt32(idx)
-        for _ in 0..<8 {
-            c = (c & 1) != 0 ? (0xEDB8_8320 ^ (c >> 1)) : (c >> 1)
-        }
-        return c
-    }
-
     private let destinationURL: URL
     private let tempURL: URL
     private let layout: PixelLayout
@@ -195,7 +188,7 @@ public final class StreamingAPNGWriter {
         return try MetalRuntime.withTransientPageBuffer(count: rawSize) { (rawPtr: UnsafeMutablePointer<UInt8>) in
             pixels.withUnsafeBytes { srcRaw in
                 guard let src = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                for y in 0..<height {
+                let encodeRow: (Int) -> Void = { y in
                     let dstRow = rawPtr.advanced(by: y * rowStride)
                     dstRow[0] = 1 // PNG Sub filter (fast + strong compression on smooth images/masks)
                     let outPixels = dstRow.advanced(by: 1)
@@ -222,6 +215,11 @@ public final class StreamingAPNGWriter {
                         }
                     }
                 }
+                if width * height >= 262_144 {
+                    DispatchQueue.concurrentPerform(iterations: height) { y in encodeRow(y) }
+                } else {
+                    for y in 0..<height { encodeRow(y) }
+                }
             }
 
             let adler = Self.adler32(rawPtr, count: rawSize)
@@ -244,16 +242,19 @@ public final class StreamingAPNGWriter {
     private func writeChunk(handle: FileHandle, type: String, payload: Data) throws {
         let typeBytes = Array(type.utf8)
         guard typeBytes.count == 4 else { throw WriterError.couldNotWriteImage }
-        var crc: UInt32 = 0xFFFF_FFFF
-        for b in typeBytes {
-            crc = Self.crcTable[Int((crc ^ UInt32(b)) & 0xFF)] ^ (crc >> 8)
-        }
-        payload.withUnsafeBytes { raw in
-            for b in raw {
-                crc = Self.crcTable[Int((crc ^ UInt32(b)) & 0xFF)] ^ (crc >> 8)
+        var crc: UInt32 = 0
+        typeBytes.withUnsafeBufferPointer { typeRaw in
+            if let base = typeRaw.baseAddress {
+                crc = UInt32(truncatingIfNeeded: zlib.crc32_z(
+                    0, UnsafeRawPointer(base).assumingMemoryBound(to: Bytef.self), typeBytes.count))
             }
         }
-        crc ^= 0xFFFF_FFFF
+        payload.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                crc = UInt32(truncatingIfNeeded: zlib.crc32_z(
+                    uLong(crc), base.assumingMemoryBound(to: Bytef.self), payload.count))
+            }
+        }
 
         var header = Data(capacity: 8)
         appendBE(UInt32(payload.count), to: &header)
@@ -270,21 +271,7 @@ public final class StreamingAPNGWriter {
     }
 
     private static func adler32(_ ptr: UnsafePointer<UInt8>, count: Int) -> UInt32 {
-        var s1: UInt32 = 1
-        var s2: UInt32 = 0
-        let mod: UInt32 = 65521
-        var i = 0
-        while i < count {
-            let chunkEnd = min(count, i + 5552)
-            while i < chunkEnd {
-                s1 &+= UInt32(ptr[i])
-                s2 &+= s1
-                i += 1
-            }
-            s1 %= mod
-            s2 %= mod
-        }
-        return (s2 << 16) | s1
+        UInt32(truncatingIfNeeded: zlib.adler32_z(1, UnsafeRawPointer(ptr).assumingMemoryBound(to: Bytef.self), count))
     }
 
     private func appendBE(_ value: UInt32, to data: inout Data) {

@@ -149,10 +149,18 @@ public enum ImageCompositor {
         )
     }
 
+    /// Division-free `(x * w + 127) / 255` for `x, w in 0...255`, proven
+    /// for all 65,536 pairs by `CPUOptimizationParityTests`. Uses the
+    /// same rounding (`.5` rounds up) as the integer division form.
+    @inline(__always) static func div255(_ x: Int, _ w: Int) -> Int {
+        let t = x * w &+ 128
+        return (t &+ (t >> 8)) >> 8
+    }
+
     private static func decontaminateForeground(
         rgba8: UnsafeMutablePointer<UInt8>,
         predictedMask: UnsafePointer<UInt8>,
-        weightAt: (Int) -> UInt8,
+        weightAt: @escaping (Int) -> UInt8,
         width: Int,
         height: Int
     ) throws {
@@ -160,34 +168,113 @@ public enum ImageCompositor {
         guard !overflow, width > 0, height > 0 else {
             throw CompositorError.invalidDimensions
         }
-        let (byteCount, byteOverflow) = pixelCount.multipliedReportingOverflow(by: 4)
+        let (_, byteOverflow) = pixelCount.multipliedReportingOverflow(by: 4)
         guard !byteOverflow else {
             throw CompositorError.invalidDimensions
         }
         let kernel = UInt32(max(3, min(31, ((min(width, height) / 80) | 1))))
         let rowBytes = width * 4
+        // Two `kernel x kernel` box-blur passes have receptive radius
+        // `kernel - 1` (2 * ((kernel - 1) / 2)). A strip of `stripHeight`
+        // output rows therefore only needs `halo` input rows on each
+        // side, and `kvImageEdgeExtend` clamps the strip's input edges
+        // exactly as the full image clamps the image's edges. Sequential
+        // strips with one reused pair of buffers: no full-image transients.
+        let stripHeight = 128
+        let halo = Int(kernel)
+        let large = height > stripHeight && pixelCount >= 262_144
 
-        try MetalRuntime.withTransientPageBuffer(count: byteCount) { (bufA: UnsafeMutablePointer<UInt8>) in
-            try MetalRuntime.withTransientPageBuffer(count: byteCount) { (bufB: UnsafeMutablePointer<UInt8>) in
-                for i in 0..<pixelCount {
+        // Query the convolve temp-buffer size once (it depends only on the
+        // kernel and width, not on the strip height) so the per-strip calls
+        // reuse a single allocation instead of allocating internally.
+        let probeBase = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+        var probe = vImage_Buffer(data: probeBase, height: 1, width: 1, rowBytes: 4)
+        let tempSize = vImageBoxConvolve_ARGB8888(&probe, &probe, nil, 0, 0,
+                                                  kernel, kernel, nil,
+                                                  vImage_Flags(kvImageGetTempBufferSize))
+        probeBase.deallocate()
+        let hasTempBuffer = tempSize > 0
+        // One reusable pair of strip buffers, allocated once for the
+        // largest strip (a full strip plus halo on both sides).
+        let maxInHeight = min(height, stripHeight + 2 * halo)
+        let stripBufA = UnsafeMutablePointer<UInt8>.allocate(capacity: maxInHeight * rowBytes)
+        let stripBufB = UnsafeMutablePointer<UInt8>.allocate(capacity: maxInHeight * rowBytes)
+        // Carry buffer: pristine (pre-blend) RGB/alpha of the last `halo`
+        // output rows of the previous strip. The next strip's top halo
+        // rows overlap those rows, whose rgba8 RGB has already been
+        // blended by the previous strip; the pre-weight pass must read
+        // the pristine values, so they are snapshotted here.
+        let carry = UnsafeMutablePointer<UInt8>.allocate(capacity: halo * rowBytes)
+        defer {
+            stripBufA.deallocate()
+            stripBufB.deallocate()
+            carry.deallocate()
+        }
+        let tempBuffer = hasTempBuffer
+            ? UnsafeMutablePointer<UInt8>.allocate(capacity: tempSize) : nil
+        defer { tempBuffer?.deallocate() }
+        let stripCount = (height + stripHeight - 1) / stripHeight
+        for strip in 0..<stripCount {
+            let yStart = strip * stripHeight
+            let yEnd = min(height, yStart + stripHeight)
+            let inStart = max(0, yStart - halo)
+            let inEnd = min(height, yEnd + halo)
+            let inHeight = inEnd - inStart
+            // Pre-weight: every input row of the strip (incl. halo).
+            let fillRange = inStart..<inEnd
+            let fillBody: (Int) -> Void = { y in
+                for x in 0..<width {
+                    let i = y * width + x
                     let base = i << 2
                     let a = Int(weightAt(i))
                     let w = (a * a + 127) / 255
-                    bufA[base] = UInt8((Int(rgba8[base]) * w + 127) / 255)
-                    bufA[base &+ 1] = UInt8((Int(rgba8[base &+ 1]) * w + 127) / 255)
-                    bufA[base &+ 2] = UInt8((Int(rgba8[base &+ 2]) * w + 127) / 255)
-                    bufA[base &+ 3] = UInt8(w)
+                    let o = (y - inStart) * rowBytes + x * 4
+                    if y < yStart {
+                        // Top halo row: pristine RGB from the carry snapshot
+                        // (rgba8 RGB here was already blended by the
+                        // previous strip; alpha is never modified).
+                        let co = (y - (yStart - halo)) * rowBytes + x * 4
+                        stripBufA[o] = UInt8(div255(Int(carry[co]), w))
+                        stripBufA[o &+ 1] = UInt8(div255(Int(carry[co &+ 1]), w))
+                        stripBufA[o &+ 2] = UInt8(div255(Int(carry[co &+ 2]), w))
+                    } else {
+                        stripBufA[o] = UInt8(div255(Int(rgba8[base]), w))
+                        stripBufA[o &+ 1] = UInt8(div255(Int(rgba8[base &+ 1]), w))
+                        stripBufA[o &+ 2] = UInt8(div255(Int(rgba8[base &+ 2]), w))
+                    }
+                    stripBufA[o &+ 3] = UInt8(w)
                 }
-
-                var vA = vImage_Buffer(data: bufA, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: rowBytes)
-                var vB = vImage_Buffer(data: bufB, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: rowBytes)
-                let flags = vImage_Flags(kvImageEdgeExtend)
-                let err1 = vImageBoxConvolve_ARGB8888(&vA, &vB, nil, 0, 0, kernel, kernel, nil, flags)
-                guard err1 == kvImageNoError else { throw CompositorError.blurFailed(err1) }
-                let err2 = vImageBoxConvolve_ARGB8888(&vB, &vA, nil, 0, 0, kernel, kernel, nil, flags)
-                guard err2 == kvImageNoError else { throw CompositorError.blurFailed(err2) }
-
-                for i in 0..<pixelCount {
+            }
+            if large && inHeight >= stripHeight {
+                DispatchQueue.concurrentPerform(iterations: inHeight) { ly in
+                    fillBody(inStart + ly)
+                }
+            } else {
+                for y in fillRange { fillBody(y) }
+            }
+            var vA = vImage_Buffer(data: stripBufA, height: vImagePixelCount(inHeight),
+                                   width: vImagePixelCount(width), rowBytes: rowBytes)
+            var vB = vImage_Buffer(data: stripBufB, height: vImagePixelCount(inHeight),
+                                   width: vImagePixelCount(width), rowBytes: rowBytes)
+            let flags = vImage_Flags(kvImageEdgeExtend)
+            let err1 = vImageBoxConvolve_ARGB8888(&vA, &vB, tempBuffer, 0, 0, kernel, kernel, nil, flags)
+            guard err1 == kvImageNoError else { throw CompositorError.blurFailed(err1) }
+            let err2 = vImageBoxConvolve_ARGB8888(&vB, &vA, tempBuffer, 0, 0, kernel, kernel, nil, flags)
+            guard err2 == kvImageNoError else { throw CompositorError.blurFailed(err2) }
+            // Snapshot the last `halo` output rows' pristine RGB/alpha
+            // into carry BEFORE the blend below mutates rgba8.
+            if yEnd - yStart >= 1 && halo > 0 {
+                let carryRows = min(halo, yEnd - yStart)
+                for r in 0..<carryRows {
+                    let y = yEnd - carryRows + r
+                    memcpy(carry.advanced(by: r * rowBytes),
+                           rgba8.advanced(by: y * rowBytes), rowBytes)
+                }
+            }
+            // Post-blend: only output rows [yStart, yEnd).
+            let blendBody: (Int) -> Void = { y in
+                for x in 0..<width {
+                    let i = y * width + x
                     let base = i << 2
                     let effectiveA = Int(weightAt(i))
                     if effectiveA == 0 {
@@ -198,13 +285,13 @@ public enum ImageCompositor {
                     }
                     let predA = Int(predictedMask[i])
                     if predA == 255 { continue }
-                    let bw = Int(bufA[base &+ 3])
+                    let o = (y - inStart) * rowBytes + x * 4
+                    let bw = Int(stripBufA[o &+ 3])
                     guard bw > 0 else { continue }
                     let half = bw >> 1
-                    let fR = min(255, (Int(bufA[base]) * 255 + half) / bw)
-                    let fG = min(255, (Int(bufA[base &+ 1]) * 255 + half) / bw)
-                    let fB = min(255, (Int(bufA[base &+ 2]) * 255 + half) / bw)
-
+                    let fR = min(255, (Int(stripBufA[o]) * 255 + half) / bw)
+                    let fG = min(255, (Int(stripBufA[o &+ 1]) * 255 + half) / bw)
+                    let fB = min(255, (Int(stripBufA[o &+ 2]) * 255 + half) / bw)
                     let alphaF = Float(predA) / 255.0
                     let conf = min(1.0, Float(bw) / 16.0)
                     let strength = (1.0 - alphaF) * conf
@@ -213,6 +300,13 @@ public enum ImageCompositor {
                     rgba8[base &+ 1] = UInt8(clamping: Int((Float(rgba8[base &+ 1]) * keep + Float(fG) * strength).rounded()))
                     rgba8[base &+ 2] = UInt8(clamping: Int((Float(rgba8[base &+ 2]) * keep + Float(fB) * strength).rounded()))
                 }
+            }
+            if large && (yEnd - yStart) >= stripHeight {
+                DispatchQueue.concurrentPerform(iterations: yEnd - yStart) { ly in
+                    blendBody(yStart + ly)
+                }
+            } else {
+                for y in yStart..<yEnd { blendBody(y) }
             }
         }
     }
@@ -266,11 +360,19 @@ public enum ImageCompositor {
                 }
                 // Combine source soft coverage with predicted opacity in place so transparent
                 // source pixels stay 0 and opaque inputs (srcA == 255) reduce identically to m[i].
-                for i in 0..<pixelCount {
+                let combineBody: (Int) -> Void = { i in
                     let base = i << 2
                     let srcA = Int(dst[base &+ 3])
                     let predA = Int(m[i])
-                    dst[base &+ 3] = UInt8((srcA * predA + 127) / 255)
+                    dst[base &+ 3] = srcA == 255 ? UInt8(predA)
+                        : UInt8(div255(srcA, predA))
+                }
+                if pixelCount >= 262_144 {
+                    DispatchQueue.concurrentPerform(iterations: height) { y in
+                        for x in 0..<width { combineBody(y * width + x) }
+                    }
+                } else {
+                    for i in 0..<pixelCount { combineBody(i) }
                 }
                 if decontaminate {
                     try decontaminateForeground(
@@ -285,23 +387,45 @@ public enum ImageCompositor {
                     let bgR = Int(bg.r)
                     let bgG = Int(bg.g)
                     let bgB = Int(bg.b)
-                    for i in 0..<pixelCount {
+                    // Three-term /255 via the same shift-mul identity as
+                    // div255, extended to a sum of two products: the result
+                    // equals (c*a + bg*inv + 127) / 255 exactly for all
+                    // c, a, bg, inv in 0...255 (proven exhaustively in
+                    // CPUOptimizationParityTests).
+                    let blendBody: (Int) -> Void = { i in
                         let base = i << 2
                         let a = Int(dst[base &+ 3])
                         let inv = 255 - a
-                        dst[base] = UInt8((Int(dst[base]) * a + bgR * inv + 127) / 255)
-                        dst[base &+ 1] = UInt8((Int(dst[base &+ 1]) * a + bgG * inv + 127) / 255)
-                        dst[base &+ 2] = UInt8((Int(dst[base &+ 2]) * a + bgB * inv + 127) / 255)
+                        let tR = Int(dst[base]) * a &+ bgR * inv &+ 128
+                        let tG = Int(dst[base &+ 1]) * a &+ bgG * inv &+ 128
+                        let tB = Int(dst[base &+ 2]) * a &+ bgB * inv &+ 128
+                        dst[base] = UInt8((tR &+ (tR >> 8)) >> 8)
+                        dst[base &+ 1] = UInt8((tG &+ (tG >> 8)) >> 8)
+                        dst[base &+ 2] = UInt8((tB &+ (tB >> 8)) >> 8)
                         dst[base &+ 3] = 255
                     }
+                    if pixelCount >= 262_144 {
+                        DispatchQueue.concurrentPerform(iterations: height) { y in
+                            for x in 0..<width { blendBody(y * width + x) }
+                        }
+                    } else {
+                        for i in 0..<pixelCount { blendBody(i) }
+                    }
                 } else if !decontaminate {
-                    for i in 0..<pixelCount {
+                    let zeroBody: (Int) -> Void = { i in
                         let base = i << 2
                         if dst[base &+ 3] == 0 {
-                            dst[base] = 0
-                            dst[base &+ 1] = 0
-                            dst[base &+ 2] = 0
+                            // RGB already 0 when alpha was combined from 0;
+                            // write all four bytes as one UInt32 store.
+                            UnsafeMutableRawPointer(mutating: dst.advanced(by: base)).assumingMemoryBound(to: UInt32.self)[0] = 0
                         }
+                    }
+                    if pixelCount >= 262_144 {
+                        DispatchQueue.concurrentPerform(iterations: height) { y in
+                            for x in 0..<width { zeroBody(y * width + x) }
+                        }
+                    } else {
+                        for i in 0..<pixelCount { zeroBody(i) }
                     }
                 }
             }

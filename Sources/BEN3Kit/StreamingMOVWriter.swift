@@ -102,9 +102,25 @@ public final class StreamingMOVWriter {
                     for x in 0..<width {
                         let o = x << 2
                         let a = Int(sRow[o &+ 3])
-                        dRow[o] = UInt8((Int(sRow[o &+ 2]) * a + 127) / 255)
-                        dRow[o &+ 1] = UInt8((Int(sRow[o &+ 1]) * a + 127) / 255)
-                        dRow[o &+ 2] = UInt8((Int(sRow[o]) * a + 127) / 255)
+                        if a == 0 {
+                            UnsafeMutableRawPointer(mutating: dRow.advanced(by: o)).assumingMemoryBound(to: UInt32.self)[0] = 0
+                            continue
+                        }
+                        if a == 255 {
+                            dRow[o] = sRow[o &+ 2]
+                            dRow[o &+ 1] = sRow[o &+ 1]
+                            dRow[o &+ 2] = sRow[o]
+                            dRow[o &+ 3] = 255
+                            continue
+                        }
+                        // Division-free `(v * a + 127) / 255` via shift-mul,
+                        // exact for all 65,536 (v, a) pairs.
+                        let tB = Int(sRow[o &+ 2]) * a &+ 128
+                        let tG = Int(sRow[o &+ 1]) * a &+ 128
+                        let tR = Int(sRow[o]) * a &+ 128
+                        dRow[o] = UInt8((tB &+ (tB >> 8)) >> 8)
+                        dRow[o &+ 1] = UInt8((tG &+ (tG >> 8)) >> 8)
+                        dRow[o &+ 2] = UInt8((tR &+ (tR >> 8)) >> 8)
                         dRow[o &+ 3] = UInt8(a)
                     }
                 } else {

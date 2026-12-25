@@ -317,35 +317,33 @@ public final class BEN3MaskRefinementEditor: @unchecked Sendable {
 
     private func matchOffset(from a: BEN3RGBAFrame, to b: BEN3RGBAFrame, at anchor: (x: Int, y: Int),
                             options: BEN3MaskPropagationOptions) -> (dx: Int, dy: Int)? {
-        // First pass: best score. Second pass: the best score at
-        // any *other* offset. A near-tie means the patch repeats
-        // (texture, crowd) and shifting is guesswork, so require
-        // a clear margin as well as an absolute confidence bound.
-        var best: (offset: (Int, Int), score: Double)?
+        // Single pass tracking best and second-best over *all* offsets:
+        // a strictly lower score replaces the best (demoting the old best
+        // to second-best); any other score competes for second-best.
+        // An exact tie with the winner therefore lands in second-best
+        // with secondBest == bestScore, so the margin check below still
+        // rejects ties exactly as the old two-pass version did.
+        var bestOffset: (Int, Int)?
+        var bestScore = Double.infinity
+        var secondBestScore = Double.infinity
         let radius = options.searchRadiusPixels
         for dy in -radius...radius {
             for dx in -radius...radius {
                 guard let score = patchScore(from: a, to: b, at: anchor, offset: (dx, dy)) else { continue }
-                if let current = best, score >= current.score { continue }
-                best = (offset: (dx, dy), score: score)
+                if score < bestScore {
+                    secondBestScore = bestScore
+                    bestScore = score
+                    bestOffset = (dx, dy)
+                } else if score < secondBestScore {
+                    secondBestScore = score
+                }
             }
         }
-        // secondBest must be the best score among *all other*
-        // offsets, including ones that tie the winner exactly:
-        // an exact tie means the offset is ambiguous, not unique.
-        guard let best else { return nil }
-        var secondBest = Double.infinity
-        for dy in -radius...radius {
-            for dx in -radius...radius where (dx, dy) != best.offset {
-                guard let score = patchScore(from: a, to: b, at: anchor, offset: (dx, dy)) else { continue }
-                if score < secondBest { secondBest = score }
-            }
-        }
-        guard best.score <= options.maxMeanDifference,
-              secondBest > best.score + 4 else { return nil }
-        return (dx: best.offset.0, dy: best.offset.1)
+        guard let bestOffset else { return nil }
+        guard bestScore <= options.maxMeanDifference,
+              secondBestScore > bestScore + 4 else { return nil }
+        return (dx: bestOffset.0, dy: bestOffset.1)
     }
-
 
     /// Mean absolute per-channel difference over the 5x5 patch
     /// (alpha weighted half). Samples with either source alpha
@@ -355,27 +353,32 @@ public final class BEN3MaskRefinementEditor: @unchecked Sendable {
                             offset: (dx: Int, dy: Int)) -> Double? {
         var total = 0.0
         var samples = 0
-        for dy in -Self.patchHalf...Self.patchHalf {
-            for dx in -Self.patchHalf...Self.patchHalf {
-                let ax = anchor.x + dx, ay = anchor.y + dy
-                let bx = ax + offset.dx, by = ay + offset.dy
-                guard ax >= 0, ax < a.width, ay >= 0, ay < a.height,
-                      bx >= 0, bx < b.width, by >= 0, by < b.height,
-                      sourceAlpha(a, x: ax, y: ay) >= 8, sourceAlpha(b, x: bx, y: by) >= 8
-                else { continue }
-                var diff = 0.0
-                for channel in 0..<3 {
-                    diff += abs(Double(a.pixels[(ay * a.width + ax) * 4 + channel])
-                                - Double(b.pixels[(by * b.width + bx) * 4 + channel]))
+        return a.pixels.withUnsafeBytes { aRaw in
+            b.pixels.withUnsafeBytes { bRaw in
+                guard let aPtr = aRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                      let bPtr = bRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+                for dy in -Self.patchHalf...Self.patchHalf {
+                    for dx in -Self.patchHalf...Self.patchHalf {
+                        let ax = anchor.x + dx, ay = anchor.y + dy
+                        let bx = ax + offset.dx, by = ay + offset.dy
+                        guard ax >= 0, ax < a.width, ay >= 0, ay < a.height,
+                              bx >= 0, bx < b.width, by >= 0, by < b.height else { continue }
+                        let aBase = (ay * a.width + ax) << 2
+                        let bBase = (by * b.width + bx) << 2
+                        guard aPtr[aBase &+ 3] >= 8, bPtr[bBase &+ 3] >= 8 else { continue }
+                        var diff = 0.0
+                        diff += abs(Double(aPtr[aBase]) - Double(bPtr[bBase]))
+                        diff += abs(Double(aPtr[aBase &+ 1]) - Double(bPtr[bBase &+ 1]))
+                        diff += abs(Double(aPtr[aBase &+ 2]) - Double(bPtr[bBase &+ 2]))
+                        diff += 0.5 * abs(Double(aPtr[aBase &+ 3]) - Double(bPtr[bBase &+ 3]))
+                        total += diff
+                        samples += 1
+                    }
                 }
-                diff += 0.5 * abs(Double(sourceAlpha(a, x: ax, y: ay))
-                                  - Double(sourceAlpha(b, x: bx, y: by)))
-                total += diff
-                samples += 1
+                guard samples >= 9 else { return nil }
+                return total / Double(samples)
             }
         }
-        guard samples >= 9 else { return nil }
-        return total / Double(samples)
     }
 
     private func sourceAlpha(_ source: BEN3RGBAFrame, x: Int, y: Int) -> UInt8 {
@@ -394,7 +397,7 @@ public final class BEN3MaskRefinementEditor: @unchecked Sendable {
 
     /// (pixelIndex, influence 0...1) for every pixel the brush
     /// touches, using the nearest segment of the polyline.
-    private static func influences(_ stroke: BEN3BrushStroke, width: Int, height: Int)
+    static func influences(_ stroke: BEN3BrushStroke, width: Int, height: Int)
         -> [(index: Int, influence: Double)] {
         let radiusPx = max(0.5, stroke.settings.radius * Double(min(width, height)))
         let core = radiusPx * stroke.settings.hardness
@@ -410,19 +413,40 @@ public final class BEN3MaskRefinementEditor: @unchecked Sendable {
         let loY = max(0, Int((pixelPoints.map(\.y).min() ?? 0).rounded(.down) - radiusPx - 1))
         let hiY = min(height - 1, Int((pixelPoints.map(\.y).max() ?? 0).rounded(.up) + radiusPx + 1))
         guard loX <= hiX, loY <= hiY else { return [] }
-        var out: [(index: Int, influence: Double)] = []
-        for y in loY...hiY {
-            for x in loX...hiX {
-                var minSq = Double.infinity
-                for (a, b) in segments {
-                    let dx = b.0 - a.0, dy = b.1 - a.1
-                    let lenSq = dx * dx + dy * dy
+        let bboxW = hiX - loX + 1
+        let bboxH = hiY - loY + 1
+        // Per-segment local scan: each segment only touches its own
+        // clamped bounding box, so work is O(S * segment bbox) rather
+        // than O(W * H * S). Bit-exact: minSq is a pure min over the
+        // same per-pixel distance computations, order-independent.
+        var minSq = [Double](repeating: .infinity, count: bboxW * bboxH)
+        for (a, b) in segments {
+            let dx = b.0 - a.0, dy = b.1 - a.1
+            let lenSq = dx * dx + dy * dy
+            let segLoX = max(loX, Int(min(a.0, b.0).rounded(.down) - radiusPx - 1))
+            let segHiX = min(hiX, Int(max(a.0, b.0).rounded(.up) + radiusPx + 1))
+            let segLoY = max(loY, Int(min(a.1, b.1).rounded(.down) - radiusPx - 1))
+            let segHiY = min(hiY, Int(max(a.1, b.1).rounded(.up) + radiusPx + 1))
+            guard segLoX <= segHiX, segLoY <= segHiY else { continue }
+            for y in segLoY...segHiY {
+                for x in segLoX...segHiX {
                     let t = lenSq == 0 ? 0 : min(1, max(0, ((Double(x) + 0.5 - a.0) * dx + (Double(y) + 0.5 - a.1) * dy) / lenSq))
                     let px = a.0 + t * dx - (Double(x) + 0.5), py = a.1 + t * dy - (Double(y) + 0.5)
-                    minSq = min(minSq, px * px + py * py)
+                    let localIdx = (y - loY) * bboxW + (x - loX)
+                    let dSq = px * px + py * py
+                    if dSq < minSq[localIdx] { minSq[localIdx] = dSq }
                 }
-                guard minSq <= radiusPx * radiusPx else { continue }
-                let d = minSq.squareRoot()
+            }
+        }
+        // Emit in exact row-major (y, x) order, same as before.
+        var out: [(index: Int, influence: Double)] = []
+        let radiusSq = radiusPx * radiusPx
+        for y in loY...hiY {
+            for x in loX...hiX {
+                let localIdx = (y - loY) * bboxW + (x - loX)
+                let dSq = minSq[localIdx]
+                guard dSq <= radiusSq else { continue }
+                let d = dSq.squareRoot()
                 let influence: Double
                 if d <= core { influence = 1 }
                 else if falloff <= 0 { influence = 0 }
@@ -439,31 +463,40 @@ public final class BEN3MaskRefinementEditor: @unchecked Sendable {
         -> BEN3CompositedFrame {
         var pixels = frame.pixels
         let isErase = stroke.settings.mode == .erase
-        for (index, influence) in influences(stroke, width: frame.width, height: frame.height) {
-            if let skipManual, skipManual.contains(index) { continue }
-            let base = index << 2
-            let oldAlpha = Int(pixels[base + 3])
-            let effective = influence * strength
-            let newAlpha: Int
-            if isErase {
-                newAlpha = Int((Double(oldAlpha) * (1 - effective)).rounded())
-            } else {
-                let srcAlpha = Int(sourceAlpha(source, x: index % frame.width, y: index / frame.width))
-                newAlpha = min(srcAlpha, max(oldAlpha, Int((Double(srcAlpha) * effective).rounded())))
-            }
-            pixels[base + 3] = UInt8(min(255, max(0, newAlpha)))
-            if !isErase && effective > 0 {
-                let srcBase = base
-                pixels[base] = source.pixels[srcBase]
-                pixels[base + 1] = source.pixels[srcBase + 1]
-                pixels[base + 2] = source.pixels[srcBase + 2]
-            }
-            if pixels[base + 3] == 0 {
-                pixels[base] = 0; pixels[base + 1] = 0; pixels[base + 2] = 0
+        let frameWidth = frame.width
+        let frameHeight = frame.height
+        let duration = frame.duration
+        let touches = influences(stroke, width: frameWidth, height: frameHeight)
+        pixels.withUnsafeMutableBytes { dstRaw in
+            source.pixels.withUnsafeBytes { srcRaw in
+                guard let dst = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                      let srcPtr = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                for (index, influence) in touches {
+                    if let skipManual, skipManual.contains(index) { continue }
+                    let base = index << 2
+                    let oldAlpha = Int(dst[base &+ 3])
+                    let effective = influence * strength
+                    let newAlpha: Int
+                    if isErase {
+                        newAlpha = Int((Double(oldAlpha) * (1 - effective)).rounded())
+                    } else {
+                        let srcAlpha = Int(srcPtr[base &+ 3])
+                        newAlpha = min(srcAlpha, max(oldAlpha, Int((Double(srcAlpha) * effective).rounded())))
+                    }
+                    dst[base &+ 3] = UInt8(min(255, max(0, newAlpha)))
+                    if !isErase && effective > 0 {
+                        dst[base] = srcPtr[base]
+                        dst[base &+ 1] = srcPtr[base &+ 1]
+                        dst[base &+ 2] = srcPtr[base &+ 2]
+                    }
+                    if dst[base &+ 3] == 0 {
+                        dst[base] = 0; dst[base &+ 1] = 0; dst[base &+ 2] = 0
+                    }
+                }
             }
         }
-        return BEN3CompositedFrame(pixels: pixels, width: frame.width,
-                                   height: frame.height, duration: frame.duration)
+        return BEN3CompositedFrame(pixels: pixels, width: frameWidth,
+                                   height: frameHeight, duration: duration)
     }
 
     private static func sourceAlpha(_ source: BEN3RGBAFrame, x: Int, y: Int) -> UInt8 {
