@@ -232,21 +232,27 @@ public final class MaskGIFWriter {
     }
 
     private func encodeLZW(maskBytes: Data) throws {
-        var subBlock = [UInt8](repeating: 0, count: 256)
-        var subCount = 0
-        var bitAcc: UInt32 = 0
+        // Bit-exact rewrite of the previous encoder: a UInt64
+        // accumulator replaces the UInt32 one, and the sub-block is a
+        // malloc'd buffer written through a raw pointer instead of a
+        // Swift Array, avoiding repeated bridging copies.
+        var bitAcc: UInt64 = 0
         var bitCount = 0
         var nextCode = Self.firstFreeCode
         var codeSize = 9
         var codeLimit = 512
 
+        guard let subBlock = malloc(256) else {
+            throw WriterError.couldNotWriteImage
+        }
+        defer { free(subBlock) }
+        let subPtr = subBlock.assumingMemoryBound(to: UInt8.self)
+        var subCount = 0
+
         func flushSubBlock() throws {
             guard subCount > 0 else { return }
-            subBlock[0] = UInt8(subCount)
-            subBlock.withUnsafeBufferPointer { ptr in
-                guard let base = ptr.baseAddress else { return }
-                writeBuffer.append(contentsOf: UnsafeBufferPointer(start: base, count: subCount + 1))
-            }
+            subPtr[0] = UInt8(subCount)
+            writeBuffer.append(contentsOf: UnsafeBufferPointer(start: subPtr, count: subCount + 1))
             subCount = 0
             if writeBuffer.count >= Self.flushThresholdBytes {
                 try flushWriteBuffer()
@@ -254,11 +260,11 @@ public final class MaskGIFWriter {
         }
 
         func emit(_ code: Int, bits: Int) throws {
-            bitAcc |= UInt32(code) << bitCount
+            bitAcc |= UInt64(code) << bitCount
             bitCount += bits
             while bitCount >= 8 {
                 subCount += 1
-                subBlock[subCount] = UInt8(bitAcc & 0xFF)
+                subPtr[subCount] = UInt8(bitAcc & 0xFF)
                 bitAcc >>= 8
                 bitCount -= 8
                 if subCount == 255 {
@@ -338,7 +344,7 @@ public final class MaskGIFWriter {
                         try emit(Self.eoiCode, bits: codeSize)
                         if bitCount > 0 {
                             subCount += 1
-                            subBlock[subCount] = UInt8(bitAcc & 0xFF)
+                            subPtr[subCount] = UInt8(bitAcc & 0xFF)
                             bitAcc = 0
                             bitCount = 0
                         }

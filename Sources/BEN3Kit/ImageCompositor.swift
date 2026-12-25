@@ -104,6 +104,30 @@ public enum ImageCompositor {
             return maskBytes
         }
 
+        // `vImageScale_Planar8` overwrites every destination byte, so skip
+        // zero-initializing large outputs. Small outputs keep `Data(count:)`
+        // (zero-fill is cheaper than an uninitialized malloc + Data dance).
+        if dstCount >= 65_536 {
+            guard let dstBase = malloc(dstCount) else { throw CompositorError.resizeFailed(-1) }
+            let err: vImage_Error = maskBytes.withUnsafeBytes { srcRaw in
+                guard let srcBase = srcRaw.baseAddress else { return kvImageMemoryAllocationError }
+                var src = vImage_Buffer(
+                    data: UnsafeMutableRawPointer(mutating: srcBase),
+                    height: vImagePixelCount(fromHeight),
+                    width: vImagePixelCount(fromWidth),
+                    rowBytes: fromWidth
+                )
+                var dst = vImage_Buffer(
+                    data: dstBase,
+                    height: vImagePixelCount(toHeight),
+                    width: vImagePixelCount(toWidth),
+                    rowBytes: toWidth
+                )
+                return vImageScale_Planar8(&src, &dst, nil, vImage_Flags(kvImageHighQualityResampling))
+            }
+            guard err == kvImageNoError else { throw CompositorError.resizeFailed(err) }
+            return Data(bytesNoCopy: UnsafeMutableRawPointer(dstBase), count: dstCount, deallocator: .free)
+        }
         var output = Data(count: dstCount)
         let err: vImage_Error = maskBytes.withUnsafeBytes { srcRaw in
             output.withUnsafeMutableBytes { dstRaw in
@@ -143,7 +167,7 @@ public enum ImageCompositor {
         try decontaminateForeground(
             rgba8: rgba8,
             predictedMask: mask,
-            weightAt: { mask[$0] },
+            weight: .mask(mask),
             width: width,
             height: height
         )
@@ -157,10 +181,28 @@ public enum ImageCompositor {
         return (t &+ (t >> 8)) >> 8
     }
 
+    // 256-entry lookup for `w = (a * a + 127) / 255`, replacing the per-pixel
+    // integer division in the decontaminate fill pass. Indices `0...11`
+    // yield `w == 0`; index `255` yields `w == 255`.
+    static let alphaSqLUT: [UInt8] = (0...255).map { UInt8(($0 * $0 + 127) / 255) }
+
+    private enum WeightSource {
+        case mask(UnsafePointer<UInt8>)
+        case rgbaAlpha(UnsafeMutablePointer<UInt8>)
+
+        @inline(__always)
+        func weight(_ i: Int) -> UInt8 {
+            switch self {
+            case .mask(let mask): return mask[i]
+            case .rgbaAlpha(let rgba): return rgba[i << 2 | 3]
+            }
+        }
+    }
+
     private static func decontaminateForeground(
         rgba8: UnsafeMutablePointer<UInt8>,
         predictedMask: UnsafePointer<UInt8>,
-        weightAt: @escaping (Int) -> UInt8,
+        weight: WeightSource,
         width: Int,
         height: Int
     ) throws {
@@ -226,9 +268,29 @@ public enum ImageCompositor {
                 for x in 0..<width {
                     let i = y * width + x
                     let base = i << 2
-                    let a = Int(weightAt(i))
-                    let w = (a * a + 127) / 255
+                    let w = Int(alphaSqLUT[Int(weight.weight(i))])
                     let o = (y - inStart) * rowBytes + x * 4
+                    if w == 0 {
+                        // (c * 0 + 127) / 255 == 0 for every channel; store
+                        // the zeroed pixel in one 4-byte word.
+                        UnsafeMutableRawPointer(stripBufA.advanced(by: o)).assumingMemoryBound(to: UInt32.self)[0] = 0
+                        continue
+                    }
+                    if w == 255 {
+                        // div255(c, 255) == c. Copy RGB verbatim.
+                        let srcRow: UnsafePointer<UInt8>
+                        if y < yStart {
+                            let co = (y - (yStart - halo)) * rowBytes + x * 4
+                            srcRow = UnsafePointer(carry.advanced(by: co))
+                        } else {
+                            srcRow = UnsafePointer(rgba8.advanced(by: base))
+                        }
+                        stripBufA[o] = srcRow[0]
+                        stripBufA[o &+ 1] = srcRow[1]
+                        stripBufA[o &+ 2] = srcRow[2]
+                        stripBufA[o &+ 3] = 255
+                        continue
+                    }
                     if y < yStart {
                         // Top halo row: pristine RGB from the carry snapshot
                         // (rgba8 RGB here was already blended by the
@@ -276,8 +338,11 @@ public enum ImageCompositor {
                 for x in 0..<width {
                     let i = y * width + x
                     let base = i << 2
-                    let effectiveA = Int(weightAt(i))
+                    let effectiveA = Int(weight.weight(i))
                     if effectiveA == 0 {
+                        // Zero only RGB: the alpha byte is left untouched so
+                        // a public `decontaminateForeground` call with a
+                        // separate mask preserves `rgba8[base+3]` exactly.
                         rgba8[base] = 0
                         rgba8[base &+ 1] = 0
                         rgba8[base &+ 2] = 0
@@ -360,6 +425,71 @@ public enum ImageCompositor {
                 }
                 // Combine source soft coverage with predicted opacity in place so transparent
                 // source pixels stay 0 and opaque inputs (srcA == 255) reduce identically to m[i].
+                // With `!decontaminate`, combine + finish (background
+                // blend, or zeroing transparent pixels) fuse into one pass:
+                // `blendBody`/`zeroBody` read only the freshly combined
+                // alpha and the still-original RGB, so a fused pass
+                // halves memory traffic on large images. With
+                // `decontaminate`, alpha must be combined first because
+                // decontaminate reads the combined alpha as its weight.
+                if !decontaminate {
+                    if let bg = background {
+                        let bgR = Int(bg.r)
+                        let bgG = Int(bg.g)
+                        let bgB = Int(bg.b)
+                        // Three-term /255 via the same shift-mul identity as
+                        // div255, extended to a sum of two products: the
+                        // result equals (c*a + bg*inv + 127) / 255 exactly
+                        // for all c, a, bg, inv in 0...255 (proven
+                        // exhaustively in CPUOptimizationParityTests).
+                        let fusedBody: (Int) -> Void = { i in
+                            let base = i << 2
+                            let srcA = Int(dst[base &+ 3])
+                            let a = srcA == 255 ? Int(m[i]) : div255(srcA, Int(m[i]))
+                            dst[base &+ 3] = UInt8(a)
+                            let inv = 255 - a
+                            let tR = Int(dst[base]) * a &+ bgR * inv &+ 128
+                            let tG = Int(dst[base &+ 1]) * a &+ bgG * inv &+ 128
+                            let tB = Int(dst[base &+ 2]) * a &+ bgB * inv &+ 128
+                            dst[base] = UInt8((tR &+ (tR >> 8)) >> 8)
+                            dst[base &+ 1] = UInt8((tG &+ (tG >> 8)) >> 8)
+                            dst[base &+ 2] = UInt8((tB &+ (tB >> 8)) >> 8)
+                            dst[base &+ 3] = 255
+                        }
+                        if pixelCount >= 262_144 {
+                            DispatchQueue.concurrentPerform(iterations: height) { y in
+                                for x in 0..<width { fusedBody(y * width + x) }
+                            }
+                        } else {
+                            for i in 0..<pixelCount { fusedBody(i) }
+                        }
+                    } else {
+                        let fusedBody: (Int) -> Void = { i in
+                            let base = i << 2
+                            let srcA = Int(dst[base &+ 3])
+                            let a = srcA == 255 ? Int(m[i]) : div255(srcA, Int(m[i]))
+                            dst[base &+ 3] = UInt8(a)
+                            if a == 0 {
+                                // RGB already 0 when alpha was combined
+                                // from 0; write all four bytes as one
+                                // UInt32 store.
+                                UnsafeMutableRawPointer(mutating: dst.advanced(by: base))
+                                    .assumingMemoryBound(to: UInt32.self)[0] = 0
+                            }
+                        }
+                        if pixelCount >= 262_144 {
+                            DispatchQueue.concurrentPerform(iterations: height) { y in
+                                for x in 0..<width { fusedBody(y * width + x) }
+                            }
+                        } else {
+                            for i in 0..<pixelCount { fusedBody(i) }
+                        }
+                    }
+                    return
+                }
+                // `decontaminate` path only: combine alpha first, then
+                // decontaminate (which reads the combined alpha as its
+                // weight), then blend onto a background if requested.
                 let combineBody: (Int) -> Void = { i in
                     let base = i << 2
                     let srcA = Int(dst[base &+ 3])
@@ -374,15 +504,13 @@ public enum ImageCompositor {
                 } else {
                     for i in 0..<pixelCount { combineBody(i) }
                 }
-                if decontaminate {
-                    try decontaminateForeground(
-                        rgba8: dst,
-                        predictedMask: m,
-                        weightAt: { dst[($0 << 2) &+ 3] },
-                        width: width,
-                        height: height
-                    )
-                }
+                try decontaminateForeground(
+                    rgba8: dst,
+                    predictedMask: m,
+                    weight: .rgbaAlpha(dst),
+                    width: width,
+                    height: height
+                )
                 if let bg = background {
                     let bgR = Int(bg.r)
                     let bgG = Int(bg.g)
@@ -411,24 +539,8 @@ public enum ImageCompositor {
                     } else {
                         for i in 0..<pixelCount { blendBody(i) }
                     }
-                } else if !decontaminate {
-                    let zeroBody: (Int) -> Void = { i in
-                        let base = i << 2
-                        if dst[base &+ 3] == 0 {
-                            // RGB already 0 when alpha was combined from 0;
-                            // write all four bytes as one UInt32 store.
-                            UnsafeMutableRawPointer(mutating: dst.advanced(by: base)).assumingMemoryBound(to: UInt32.self)[0] = 0
-                        }
-                    }
-                    if pixelCount >= 262_144 {
-                        DispatchQueue.concurrentPerform(iterations: height) { y in
-                            for x in 0..<width { zeroBody(y * width + x) }
-                        }
-                    } else {
-                        for i in 0..<pixelCount { zeroBody(i) }
-                    }
                 }
-            }
+                }
         }
     }
 
@@ -448,13 +560,37 @@ public enum ImageCompositor {
 
         let targetURL = url.standardizedFileURL
         let ext = targetURL.pathExtension.lowercased()
-        let utType: UTType
-        var properties: CFDictionary?
         switch ext {
         case "jpg", "jpeg":
             guard !hasAlpha else {
                 throw CompositorError.formatDoesNotSupportAlpha("JPEG")
             }
+            try writeStillImageIO(rgba8: rgba8, width: width, height: height, hasAlpha: hasAlpha, to: targetURL, ext: ext)
+        case "heic":
+            try writeStillImageIO(rgba8: rgba8, width: width, height: height, hasAlpha: hasAlpha, to: targetURL, ext: ext)
+        default:
+            do {
+                try FastPNGCodec.writeStillPNG(rgba8: rgba8, width: width, height: height, hasAlpha: hasAlpha, to: targetURL)
+            } catch {
+                throw CompositorError.couldNotWriteImage
+            }
+        }
+    }
+
+    /// ImageIO path for JPEG (opaque only) and HEIC, unchanged from before
+    /// the PNG encoder split.
+    private static func writeStillImageIO(
+        rgba8: Data,
+        width: Int,
+        height: Int,
+        hasAlpha: Bool,
+        to targetURL: URL,
+        ext: String
+    ) throws {
+        let utType: UTType
+        var properties: CFDictionary?
+        switch ext {
+        case "jpg", "jpeg":
             utType = .jpeg
             properties = [kCGImageDestinationLossyCompressionQuality: 0.95] as CFDictionary
         case "heic":

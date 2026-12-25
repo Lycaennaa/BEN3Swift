@@ -1,4 +1,3 @@
-import Compression
 import Foundation
 import zlib
 
@@ -180,61 +179,21 @@ public final class StreamingAPNGWriter {
     }
 
     private func encodeZlibImage(pixels: Data, width: Int, height: Int) throws -> Data {
-        let outBpp = layout.encodedBytesPerPixel
-        let inBpp = layout.inputBytesPerPixel
-        let rowStride = 1 + width * outBpp
-        let rawSize = rowStride * height
-
-        return try MetalRuntime.withTransientPageBuffer(count: rawSize) { (rawPtr: UnsafeMutablePointer<UInt8>) in
-            pixels.withUnsafeBytes { srcRaw in
-                guard let src = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                let encodeRow: (Int) -> Void = { y in
-                    let dstRow = rawPtr.advanced(by: y * rowStride)
-                    dstRow[0] = 1 // PNG Sub filter (fast + strong compression on smooth images/masks)
-                    let outPixels = dstRow.advanced(by: 1)
-                    let srcRow = src.advanced(by: y * width * inBpp)
-                    if outBpp == inBpp {
-                        for c in 0..<outBpp {
-                            outPixels[c] = srcRow[c]
-                        }
-                        for i in outBpp..<(width * outBpp) {
-                            outPixels[i] = srcRow[i] &- srcRow[i - outBpp]
-                        }
-                    } else {
-                        // RGBA8 input -> RGB8 output (drop alpha byte)
-                        outPixels[0] = srcRow[0]
-                        outPixels[1] = srcRow[1]
-                        outPixels[2] = srcRow[2]
-                        for x in 1..<width {
-                            let si = x << 2
-                            let pi = (x - 1) << 2
-                            let di = x * 3
-                            outPixels[di] = srcRow[si] &- srcRow[pi]
-                            outPixels[di + 1] = srcRow[si + 1] &- srcRow[pi + 1]
-                            outPixels[di + 2] = srcRow[si + 2] &- srcRow[pi + 2]
-                        }
-                    }
+        do {
+            return try pixels.withUnsafeBytes { raw -> Data in
+                guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                    throw WriterError.invalidDimensions
                 }
-                if width * height >= 262_144 {
-                    DispatchQueue.concurrentPerform(iterations: height) { y in encodeRow(y) }
-                } else {
-                    for y in 0..<height { encodeRow(y) }
-                }
-            }
-
-            let adler = Self.adler32(rawPtr, count: rawSize)
-            let maxCompressed = rawSize + (rawSize >> 3) + 64
-            return try MetalRuntime.withTransientPageBuffer(count: maxCompressed) { (cmpPtr: UnsafeMutablePointer<UInt8>) in
-                let compressedSize = compression_encode_buffer(
-                    cmpPtr, maxCompressed, rawPtr, rawSize, nil, COMPRESSION_ZLIB
+                return try FastPNGCodec.encodeZlibImage(
+                    pixels: base, width: width, height: height,
+                    inputBytesPerPixel: layout.inputBytesPerPixel,
+                    outputBytesPerPixel: layout.encodedBytesPerPixel
                 )
-                guard compressedSize > 0 else { throw WriterError.compressionFailed }
-                var out = Data(capacity: 2 + compressedSize + 4)
-                // RFC 1950 zlib header: CMF=0x78 (deflate, 32K), FLG=0x01 (FCHECK valid: 0x7801 % 31 == 0)
-                out.append(contentsOf: [0x78, 0x01])
-                out.append(cmpPtr, count: compressedSize)
-                appendBE(adler, to: &out)
-                return out
+            }
+        } catch let error as FastPNGCodec.CodecError {
+            switch error {
+            case .invalidDimensions: throw WriterError.invalidDimensions
+            case .compressionFailed, .couldNotWriteImage: throw WriterError.compressionFailed
             }
         }
     }
@@ -268,10 +227,6 @@ public final class StreamingAPNGWriter {
         } catch {
             throw WriterError.couldNotWriteImage
         }
-    }
-
-    private static func adler32(_ ptr: UnsafePointer<UInt8>, count: Int) -> UInt32 {
-        UInt32(truncatingIfNeeded: zlib.adler32_z(1, UnsafeRawPointer(ptr).assumingMemoryBound(to: Bytef.self), count))
     }
 
     private func appendBE(_ value: UInt32, to data: inout Data) {
@@ -333,20 +288,44 @@ public final class StreamingColorGIFWriter {
                                   let pal = palBuf.baseAddress,
                                   let lutPtr = lutBuf.baseAddress,
                                   let stPtr = stampBuf.baseAddress else { return }
-
-                            for i in 0..<pixelCount {
-                                let base = i << 2
-                                if hasAlpha && src[base &+ 3] < 128 {
-                                    dst[i] = 255
-                                    continue
+                            if pixelCount >= 262_144 {
+                                // Large frames: resolve each distinct 15-bit
+                                // key once, in parallel, then map pixels by
+                                // pure read-only LUT lookups. No races: the
+                                // resolution phase owns the LUT exclusively
+                                // and the mapping phase only reads it.
+                                let keys = UnsafeMutablePointer<Int>.allocate(capacity: pixelCount)
+                                defer { keys.deallocate() }
+                                for i in 0..<pixelCount {
+                                    let base = i << 2
+                                    if hasAlpha && src[base &+ 3] < 128 {
+                                        keys[i] = -1
+                                    } else {
+                                        keys[i] = ((Int(src[base]) >> 3) << 10)
+                                            | ((Int(src[base &+ 1]) >> 3) << 5)
+                                            | (Int(src[base &+ 2]) >> 3)
+                                    }
                                 }
-                                let r = Int(src[base])
-                                let g = Int(src[base &+ 1])
-                                let b = Int(src[base &+ 2])
-                                let key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)
-                                if stPtr[key] == stamp {
-                                    dst[i] = lutPtr[key]
-                                } else {
+                                // Record the first pixel index for each key
+                                // (sequential scan), then resolve each key
+                                // once in parallel from its representative.
+                                // Resolution reads only src/pal and writes
+                                // only this key's LUT slots, so it is race-free.
+                                var reps = [Int](repeating: -1, count: 32768)
+                                for i in 0..<pixelCount {
+                                    let key = keys[i]
+                                    if key >= 0 && reps[key] < 0 {
+                                        reps[key] = i
+                                    }
+                                }
+                                let uniqueKeys = reps.indices.filter { reps[$0] >= 0 }
+                                DispatchQueue.concurrentPerform(iterations: uniqueKeys.count) { j in
+                                    let key = uniqueKeys[j]
+                                    if stPtr[key] == stamp { return }
+                                    let base = reps[key] &<< 2
+                                    let r = Int(src[base])
+                                    let g = Int(src[base &+ 1])
+                                    let b = Int(src[base &+ 2])
                                     var bestIdx = 0
                                     var bestDist = Int.max
                                     for c in 0..<colorCount {
@@ -361,10 +340,46 @@ public final class StreamingColorGIFWriter {
                                             if d == 0 { break }
                                         }
                                     }
-                                    let mapped = UInt8(bestIdx)
-                                    lutPtr[key] = mapped
+                                    lutPtr[key] = UInt8(bestIdx)
                                     stPtr[key] = stamp
-                                    dst[i] = mapped
+                                }
+                                DispatchQueue.concurrentPerform(iterations: pixelCount) { i in
+                                    let key = keys[i]
+                                    dst[i] = key < 0 ? UInt8(255) : lutPtr[key]
+                                }
+                            } else {
+                                for i in 0..<pixelCount {
+                                    let base = i << 2
+                                    if hasAlpha && src[base &+ 3] < 128 {
+                                        dst[i] = 255
+                                        continue
+                                    }
+                                    let r = Int(src[base])
+                                    let g = Int(src[base &+ 1])
+                                    let b = Int(src[base &+ 2])
+                                    let key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)
+                                    if stPtr[key] == stamp {
+                                        dst[i] = lutPtr[key]
+                                    } else {
+                                        var bestIdx = 0
+                                        var bestDist = Int.max
+                                        for c in 0..<colorCount {
+                                            let p = c * 3
+                                            let dr = r - Int(pal[p])
+                                            let dg = g - Int(pal[p &+ 1])
+                                            let db = b - Int(pal[p &+ 2])
+                                            let d = dr * dr + dg * dg + db * db
+                                            if d < bestDist {
+                                                bestDist = d
+                                                bestIdx = c
+                                                if d == 0 { break }
+                                            }
+                                        }
+                                        let mapped = UInt8(bestIdx)
+                                        lutPtr[key] = mapped
+                                        stPtr[key] = stamp
+                                        dst[i] = mapped
+                                    }
                                 }
                             }
                         }
@@ -372,7 +387,6 @@ public final class StreamingColorGIFWriter {
                 }
             }
         }
-
         try gifWriter.addIndexedFrame(
             indices: indices,
             localPaletteRGB: palette,
@@ -458,8 +472,30 @@ public final class StreamingColorGIFWriter {
             guard bestIdx >= 0 else { break }
             let box = boxes.remove(at: bestIdx)
             let shift = (2 - box.channel) * 8
-            samples[box.start..<box.end].sort { (($0 >> shift) & 0xFF) < (($1 >> shift) & 0xFF) }
-            let mid = (box.start + box.end) >> 1
+            // Counting-sort split on the 8-bit channel (O(N), no
+            // comparator sort). The median split lands on the same
+            // sample index as a full sort.
+            var counts = [Int](repeating: 0, count: 256)
+            for idx in box.start..<box.end {
+                counts[Int((samples[idx] >> shift) & 0xFF)] += 1
+            }
+            let total = box.end - box.start
+            var writePos = [Int](repeating: 0, count: 256)
+            var running = 0
+            for v in 0..<256 {
+                writePos[v] = running
+                running += counts[v]
+            }
+            var sorted = [UInt32](repeating: 0, count: total)
+            for idx in box.start..<box.end {
+                let v = Int((samples[idx] >> shift) & 0xFF)
+                sorted[writePos[v]] = samples[idx]
+                writePos[v] += 1
+            }
+            for (offset, value) in sorted.enumerated() {
+                samples[box.start + offset] = value
+            }
+            let mid = box.start + (total >> 1)
             boxes.append(makeBox(box.start, mid))
             boxes.append(makeBox(mid, box.end))
         }

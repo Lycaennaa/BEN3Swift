@@ -1,7 +1,4 @@
-import CoreGraphics
 import Foundation
-import ImageIO
-import UniformTypeIdentifiers
 
 public struct MaskPNGWriter {
     public enum WriterError: Error, CustomStringConvertible {
@@ -33,33 +30,11 @@ public struct MaskPNGWriter {
         guard !overflow, width > 0, height > 0, maskBytes.count == pixelCount else {
             throw WriterError.invalidMaskDimensions
         }
-        guard let provider = CGDataProvider(data: maskBytes as CFData),
-              let image = CGImage(
-                width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bitsPerPixel: 8,
-                bytesPerRow: width,
-                space: CGColorSpaceCreateDeviceGray(),
-                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
-                provider: provider,
-                decode: nil,
-                shouldInterpolate: false,
-                intent: .defaultIntent
-              ) else {
-            throw WriterError.couldNotCreateImage
-        }
-        let outputURL = url.standardizedFileURL
-        guard let destination = CGImageDestinationCreateWithURL(
-            outputURL as CFURL,
-            UTType.png.identifier as CFString,
-            1,
-            nil
-        ) else {
-            throw WriterError.couldNotCreateDestination
-        }
-        CGImageDestinationAddImage(destination, image, nil)
-        guard CGImageDestinationFinalize(destination) else {
+        do {
+            try FastPNGCodec.writeGrayscalePNG(maskBytes: maskBytes, width: width, height: height, to: url)
+        } catch {
+            // FastPNGCodec already cleaned up its staging file; surface
+            // the same writer errors the ImageIO path used to produce.
             throw WriterError.couldNotWriteImage
         }
     }
