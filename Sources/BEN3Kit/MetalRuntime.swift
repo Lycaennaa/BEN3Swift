@@ -73,17 +73,28 @@ final class MetalRuntime {
         self.device = device
         self.commandQueue = commandQueue
         self.precision = precision
-        self.kernels = try MetalKernels(device: device)
+        self.kernels = try MetalKernels(device: device, precision: precision)
         self.mpsHeapProvider = ReusableMPSHeapProvider(device: device)
 
         // Single tracked unified heap for both Encoder buffers and DPT textures.
-        // Peak live allocations: ~31.5 MiB (FP16 w/ ch-INT8 features) / ~81 MiB (FP32 & mixed).
+        // Peak live allocations: ~48 MiB (FP16, zero-copy encoder workspace) /
+        // ~88 MiB (FP32 & mixed).
         let heapDesc = MTLHeapDescriptor()
-        heapDesc.size = (precision == .fp16) ? (32 * 1024 * 1024) : (84 * 1024 * 1024)
+        heapDesc.size = (precision == .fp16) ? (48 * 1024 * 1024) : (88 * 1024 * 1024)
         heapDesc.storageMode = .shared
         heapDesc.type = .automatic
         heapDesc.hazardTrackingMode = .tracked
         self.sharedHeap = device.makeHeap(descriptor: heapDesc)
+    }
+
+    /// Persistent buffer allocated directly from the device (never `sharedHeap`),
+    /// so long-lived cached resources cannot fill or fragment the tracked heap.
+    func makePersistentBuffer(byteLength: Int) throws -> MTLBuffer {
+        guard byteLength > 0 else { throw RuntimeError.invalidTensorData }
+        guard let buffer = device.makeBuffer(length: byteLength, options: .storageModeShared) else {
+            throw RuntimeError.invalidTensorData
+        }
+        return buffer
     }
 
     static func defaultDeviceName() throws -> String {

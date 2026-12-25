@@ -271,7 +271,7 @@ public final class BEN3Engine {
                 }
                 // Single-frame fast path: head overrides are animated-only,
                 // so the classifier decides here regardless of the flag.
-                let decoder = try DPTDecoder(runtime: runtime, weights: weights)
+                let decoder = try DPTDecoder(runtime: runtime, weights: weights, convCacheEnabled: false)
                 return try decoder.runMaskBytes(features: &features)
             }
             let writer = try FrameOutputWriter(outputURL: outputURL, frameCount: 1, mode: mode)
@@ -335,7 +335,7 @@ public final class BEN3Engine {
         headOverride: Int? = nil
     ) throws -> (candidates: [Data], selected: Int, source: PreparedRGBA8Image) {
         var image: PreparedRGBA8Image? = try prefetchedFirstFrame?() ?? session.prepareRGBA8(frameIndex: frameIndex)
-        var prepared = image
+        let prepared = image
         let features = try autoreleasepool { () throws -> [DINOv3Encoder.Feature] in
             return try encoder.run(consumingImage: &image, weights: weights)
         }

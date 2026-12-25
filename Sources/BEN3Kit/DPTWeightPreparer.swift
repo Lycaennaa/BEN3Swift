@@ -518,11 +518,11 @@ final class DPTWeightPreparer {
     ) throws -> PreparedConv {
         let totalCount = cout * cin * k * k
         if runtime.precision == .fp32 {
-            let wBuf = try runtime.makeSharedBuffer(byteLength: totalCount * MemoryLayout<Float>.size)
+            let wBuf = try runtime.makePersistentBuffer(byteLength: totalCount * MemoryLayout<Float>.size)
             memcpy(wBuf.contents(), oihwFloat32, totalCount * MemoryLayout<Float>.size)
             var bBuf: MTLBuffer? = nil
             if let bias {
-                let buf = try runtime.makeSharedBuffer(byteLength: cout * MemoryLayout<Float>.size)
+                let buf = try runtime.makePersistentBuffer(byteLength: cout * MemoryLayout<Float>.size)
                 bias.withUnsafeBytes { raw in
                     guard let base = raw.baseAddress else { return }
                     memcpy(buf.contents(), base, raw.count)
@@ -536,11 +536,11 @@ final class DPTWeightPreparer {
         }
 
         // FP16 and mixed modes use Apple MPSCNNConvolution (OHWI Float16 weights + Float32 bias).
-        // Persistent MTLBuffer: cached PreparedConvs are reused
-        // across frames, so the converted OHWI weights must outlive
-        // this function (the old transient page buffer was unmapped
-        // on return, leaving the data source dangling).
-        let wBuf = try runtime.makeSharedBuffer(byteLength: totalCount * MemoryLayout<BEN3Half.Storage>.stride)
+        // Persistent device-owned buffer (never sharedHeap): cached PreparedConvs
+        // are reused across frames, so the converted OHWI weights must outlive
+        // this function (a transient page buffer would be unmapped on return,
+        // leaving the data source dangling).
+        let wBuf = try runtime.makePersistentBuffer(byteLength: totalCount * MemoryLayout<BEN3Half.Storage>.stride)
         let ohwiHalf = wBuf.contents().assumingMemoryBound(to: BEN3Half.Storage.self)
         if k == 1 {
                 try MetalRuntime.convertFloat32ToFloat16(source: oihwFloat32, destination: ohwiHalf, count: totalCount)
@@ -582,7 +582,7 @@ final class DPTWeightPreparer {
         var biasBuf: MTLBuffer?
         var biasPtr: UnsafeMutablePointer<Float>?
         if let bias, !bias.isEmpty {
-            let buf = try runtime.makeSharedBuffer(byteLength: bias.count * MemoryLayout<Float>.size)
+            let buf = try runtime.makePersistentBuffer(byteLength: bias.count * MemoryLayout<Float>.size)
             bias.withUnsafeBytes { raw in
                 guard let base = raw.baseAddress else { return }
                 memcpy(buf.contents(), base, raw.count)

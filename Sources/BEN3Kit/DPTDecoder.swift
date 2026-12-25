@@ -86,15 +86,15 @@ final class DPTDecoder {
     // across frames.
 
     func runMaskBytes(features: inout [DINOv3Encoder.Feature], headOverride: Int? = nil) throws -> Data {
-        let result = try decode(features: &features, headOverride: headOverride)
+        let result = try decode(features: &features, headOverride: headOverride, singleMaskOnly: true)
         return result.candidates[result.selected]
     }
 
     func runAllMaskBytes(features: inout [DINOv3Encoder.Feature], headOverride: Int? = nil) throws -> (candidates: [Data], selected: Int) {
-        try decode(features: &features, headOverride: headOverride)
+        try decode(features: &features, headOverride: headOverride, singleMaskOnly: false)
     }
 
-    private func decode(features: inout [DINOv3Encoder.Feature], headOverride: Int? = nil) throws -> (candidates: [Data], selected: Int) {
+    private func decode(features: inout [DINOv3Encoder.Feature], headOverride: Int? = nil, singleMaskOnly: Bool) throws -> (candidates: [Data], selected: Int) {
         guard features.count == 4 else { throw DecoderError.invalidFeatureCount }
         defer {
             // Keep fp32ColBuf/fp32OutBuf allocated across frames:
@@ -128,7 +128,7 @@ final class DPTDecoder {
         }
         return try autoreleasepool {
             let result = try runFusedFineAndTailImpl(
-                feature0: features[0], path2At128: path2At128, headOverride: headOverride)
+                feature0: features[0], path2At128: path2At128, headOverride: headOverride, singleMaskOnly: singleMaskOnly)
             features[0].purge()
             features.removeAll(keepingCapacity: false)
             MetalRuntime.purgeTextureIfStandalone(path2At128.texture)
@@ -239,68 +239,75 @@ final class DPTDecoder {
 
     // MARK: - Stages 1A, 1B, 1C (Pyramid Scales 4, 3, 2)
 
+
     private func runScale4(
         f3: DINOv3Encoder.Feature
     ) throws -> MPSImage {
-        let tS4 = try autoreleasepool { () throws -> MPSImage in
-            let tF3 = try runtime.makeTextureImage(width: 64, height: 64, channels: 768)
-            let out = try runtime.makeTextureImage(width: 64, height: 64, channels: 1024)
-            defer { MetalRuntime.purgeTextureIfStandalone(tF3.texture) }
-            let (proj3, proj3Owned) = try preparer.makeConv(weightName: "seg_head.projects.3.weight", biasName: "seg_head.projects.3.bias")
-            defer { preparer.release(proj3, owned: proj3Owned) }
-            try executeSync { cb in
-                try self.encodeTokensToTex(cb: cb, feature: f3, startRow64: 0, dst: tF3, height: 64)
-                try self.encodeConv(cb: cb, conv: proj3, src: tF3, dst: out)
-            }
-            return out
-        }
-
-        // Split resize_layers.3 (1024->1024, 3x3 s=2) into four 256-channel quarters (4.5 MiB FP16 each).
+        // Single command buffer for all of Scale 4. The 1024->1024 resize
+        // conv runs as one full conv when the pack is FP16 (packed OHWI
+        // weights are mmap-backed, no staging), else in 4 x 256 quarters.
+        let useFullResize = (weights.packFormat == .fp16) && runtime.precision != .fp32
+        let tF3 = try runtime.makeTextureImage(width: 64, height: 64, channels: 768)
+        let tS4 = try runtime.makeTextureImage(width: 64, height: 64, channels: 1024)
         let tS4Down = try runtime.makeTextureImage(width: 32, height: 32, channels: 1024)
-        for q in 0..<4 {
-            try autoreleasepool {
+        let tL4 = try runtime.makeTextureImage(width: 32, height: 32, channels: 256)
+        let tRcu2 = try runtime.makeTextureImage(width: 32, height: 32, channels: 256)
+        let tOut32 = try runtime.makeTextureImage(width: 32, height: 32, channels: 256)
+        let tScr32 = try runtime.makeTextureImage(width: 32, height: 32, channels: 256)
+        let path4At64 = try runtime.makeTextureImage(width: 64, height: 64, channels: 256)
+        let (proj3, proj3Owned) = try preparer.makeConv(weightName: "seg_head.projects.3.weight", biasName: "seg_head.projects.3.bias")
+        let (l4Conv, l4ConvOwned) = try preparer.makeConv(weightName: "seg_head.scratch.layer4_rn.weight", biasName: nil)
+        let (rcu2C1, rcu2C1Owned) = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet4.resConfUnit2.conv1", applyRelu: true)
+        let (rcu2C2, rcu2C2Owned) = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet4.resConfUnit2.conv2", applyRelu: false)
+        let (outConv, outConvOwned) = try preparer.makeConv(weightName: "seg_head.scratch.refinenet4.out_conv.weight", biasName: "seg_head.scratch.refinenet4.out_conv.bias")
+        var quarterConvs: [(DPTWeightPreparer.PreparedConv, Bool)] = []
+        if !useFullResize {
+            for q in 0..<4 {
                 let range = (q * 256)..<((q + 1) * 256)
-                let (conv, convOwned) = try preparer.makeConv(
+                quarterConvs.append(try preparer.makeConv(
                     weightName: "seg_head.resize_layers.3.weight",
                     biasName: "seg_head.resize_layers.3.bias",
-                    outChannelRange: range,
-                    stride: 2,
-                    pad: 1
-                )
-                defer { preparer.release(conv, owned: convOwned) }
-                try executeSync { cb in
+                    outChannelRange: range, stride: 2, pad: 1))
+            }
+        }
+        defer {
+            preparer.release(proj3, owned: proj3Owned)
+            preparer.release(l4Conv, owned: l4ConvOwned)
+            preparer.release(rcu2C1, owned: rcu2C1Owned)
+            preparer.release(rcu2C2, owned: rcu2C2Owned)
+            preparer.release(outConv, owned: outConvOwned)
+            for (c, o) in quarterConvs { preparer.release(c, owned: o) }
+            MetalRuntime.purgeTextureIfStandalone(tF3.texture)
+            MetalRuntime.purgeTextureIfStandalone(tS4.texture)
+            MetalRuntime.purgeTextureIfStandalone(tS4Down.texture)
+            MetalRuntime.purgeTextureIfStandalone(tL4.texture)
+            MetalRuntime.purgeTextureIfStandalone(tRcu2.texture)
+            MetalRuntime.purgeTextureIfStandalone(tOut32.texture)
+            MetalRuntime.purgeTextureIfStandalone(tScr32.texture)
+        }
+        try executeSync { cb in
+            try self.encodeTokensToTex(cb: cb, feature: f3, startRow64: 0, dst: tF3, height: 64)
+            try self.encodeConv(cb: cb, conv: proj3, src: tF3, dst: tS4)
+            if useFullResize {
+                let (fullResize, fullOwned) = try self.preparer.makeConv(
+                    weightName: "seg_head.resize_layers.3.weight",
+                    biasName: "seg_head.resize_layers.3.bias", stride: 2, pad: 1)
+                defer { self.preparer.release(fullResize, owned: fullOwned) }
+                try self.encodeConv(cb: cb, conv: fullResize, src: tS4, dst: tS4Down)
+            } else {
+                for (q, (conv, _)) in quarterConvs.enumerated() {
                     try self.encodeConv(cb: cb, conv: conv, src: tS4, dst: tS4Down, dstChannelOffset: q * 256)
                 }
             }
+            try self.encodeConv(cb: cb, conv: l4Conv, src: tS4Down, dst: tL4)
+            // resConfUnit2: relu -> conv1 -> conv2 -> residual add
+            try self.encodeTexRelu(cb: cb, src: tL4, dst: tScr32)
+            try self.encodeConv(cb: cb, conv: rcu2C1, src: tScr32, dst: tRcu2)
+            try self.encodeConv(cb: cb, conv: rcu2C2, src: tRcu2, dst: tScr32)
+            try self.encodeTexAdd(cb: cb, a: tL4, b: tScr32, dst: tRcu2)
+            try self.encodeConv(cb: cb, conv: outConv, src: tRcu2, dst: tOut32)
+            try self.encodeBilinear2x(cb: cb, src: tOut32, dst: path4At64)
         }
-        MetalRuntime.purgeTextureIfStandalone(tS4.texture)
-
-        let tL4 = try autoreleasepool { () throws -> MPSImage in
-            let out = try runtime.makeTextureImage(width: 32, height: 32, channels: 256)
-            let (l4Conv, l4ConvOwned) = try preparer.makeConv(weightName: "seg_head.scratch.layer4_rn.weight", biasName: nil)
-            defer { preparer.release(l4Conv, owned: l4ConvOwned) }
-            try executeSync { cb in
-                try self.encodeConv(cb: cb, conv: l4Conv, src: tS4Down, dst: out)
-            }
-            return out
-        }
-        MetalRuntime.purgeTextureIfStandalone(tS4Down.texture)
-
-        let tRcu2 = try runResidualConvUnit(input: tL4, prefix: "seg_head.scratch.refinenet4.resConfUnit2")
-        MetalRuntime.purgeTextureIfStandalone(tL4.texture)
-
-        let path4At64 = try runtime.makeTextureImage(width: 64, height: 64, channels: 256)
-        try autoreleasepool {
-            let tOut32 = try runtime.makeTextureImage(width: 32, height: 32, channels: 256)
-            defer { MetalRuntime.purgeTextureIfStandalone(tOut32.texture) }
-            let (outConv, outConvOwned) = try preparer.makeConv(weightName: "seg_head.scratch.refinenet4.out_conv.weight", biasName: "seg_head.scratch.refinenet4.out_conv.bias")
-            defer { preparer.release(outConv, owned: outConvOwned) }
-            try executeSync { cb in
-                try self.encodeConv(cb: cb, conv: outConv, src: tRcu2, dst: tOut32)
-                try self.encodeBilinear2x(cb: cb, src: tOut32, dst: path4At64)
-            }
-        }
-        MetalRuntime.purgeTextureIfStandalone(tRcu2.texture)
         return path4At64
     }
 
@@ -308,51 +315,53 @@ final class DPTDecoder {
         f2: DINOv3Encoder.Feature,
         path4At64: MPSImage
     ) throws -> MPSImage {
-        let tS3 = try autoreleasepool { () throws -> MPSImage in
-            let tF2 = try runtime.makeTextureImage(width: 64, height: 64, channels: 768)
-            let out = try runtime.makeTextureImage(width: 64, height: 64, channels: 1024)
-            defer { MetalRuntime.purgeTextureIfStandalone(tF2.texture) }
-            let (proj2, proj2Owned) = try preparer.makeConv(weightName: "seg_head.projects.2.weight", biasName: "seg_head.projects.2.bias")
-            defer { preparer.release(proj2, owned: proj2Owned) }
-            try executeSync { cb in
-                try self.encodeTokensToTex(cb: cb, feature: f2, startRow64: 0, dst: tF2, height: 64)
-                try self.encodeConv(cb: cb, conv: proj2, src: tF2, dst: out)
-            }
-            return out
-        }
-
-        let tL3 = try autoreleasepool { () throws -> MPSImage in
-            let out = try runtime.makeTextureImage(width: 64, height: 64, channels: 256)
-            let (l3Conv, l3ConvOwned) = try preparer.makeConv(weightName: "seg_head.scratch.layer3_rn.weight", biasName: nil)
-            defer { preparer.release(l3Conv, owned: l3ConvOwned) }
-            try executeSync { cb in
-                try self.encodeConv(cb: cb, conv: l3Conv, src: tS3, dst: out)
-            }
-            return out
-        }
-        MetalRuntime.purgeTextureIfStandalone(tS3.texture)
-
-        let tRcu1 = try runResidualConvUnit(input: tL3, prefix: "seg_head.scratch.refinenet3.resConfUnit1")
-        MetalRuntime.purgeTextureIfStandalone(tL3.texture)
-
+        // Single command buffer for all of Scale 3.
+        let tF2 = try runtime.makeTextureImage(width: 64, height: 64, channels: 768)
+        let tS3 = try runtime.makeTextureImage(width: 64, height: 64, channels: 1024)
+        let tL3 = try runtime.makeTextureImage(width: 64, height: 64, channels: 256)
+        let tRcu1 = try runtime.makeTextureImage(width: 64, height: 64, channels: 256)
         let tSkip = try runtime.makeTextureImage(width: 64, height: 64, channels: 256)
-        try executeSync { cb in
-            try self.encodeTexAdd(cb: cb, a: path4At64, b: tRcu1, dst: tSkip)
-        }
-        MetalRuntime.purgeTextureIfStandalone(tRcu1.texture)
-
-        let tRcu2 = try runResidualConvUnit(input: tSkip, prefix: "seg_head.scratch.refinenet3.resConfUnit2")
-        MetalRuntime.purgeTextureIfStandalone(tSkip.texture)
-
+        let tRcu2 = try runtime.makeTextureImage(width: 64, height: 64, channels: 256)
         let path3At64 = try runtime.makeTextureImage(width: 64, height: 64, channels: 256)
-        try autoreleasepool {
-            let (outConv, outConvOwned) = try preparer.makeConv(weightName: "seg_head.scratch.refinenet3.out_conv.weight", biasName: "seg_head.scratch.refinenet3.out_conv.bias")
-            defer { preparer.release(outConv, owned: outConvOwned) }
-            try executeSync { cb in
-                try self.encodeConv(cb: cb, conv: outConv, src: tRcu2, dst: path3At64)
-            }
+        let (proj2, proj2Owned) = try preparer.makeConv(weightName: "seg_head.projects.2.weight", biasName: "seg_head.projects.2.bias")
+        let (l3Conv, l3ConvOwned) = try preparer.makeConv(weightName: "seg_head.scratch.layer3_rn.weight", biasName: nil)
+        let (rcu1C1, rcu1C1Owned) = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet3.resConfUnit1.conv1", applyRelu: true)
+        let (rcu1C2, rcu1C2Owned) = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet3.resConfUnit1.conv2", applyRelu: false)
+        let (rcu2C1, rcu2C1Owned) = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet3.resConfUnit2.conv1", applyRelu: true)
+        let (rcu2C2, rcu2C2Owned) = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet3.resConfUnit2.conv2", applyRelu: false)
+        let (outConv, outConvOwned) = try preparer.makeConv(weightName: "seg_head.scratch.refinenet3.out_conv.weight", biasName: "seg_head.scratch.refinenet3.out_conv.bias")
+        defer {
+            preparer.release(proj2, owned: proj2Owned)
+            preparer.release(l3Conv, owned: l3ConvOwned)
+            preparer.release(rcu1C1, owned: rcu1C1Owned)
+            preparer.release(rcu1C2, owned: rcu1C2Owned)
+            preparer.release(rcu2C1, owned: rcu2C1Owned)
+            preparer.release(rcu2C2, owned: rcu2C2Owned)
+            preparer.release(outConv, owned: outConvOwned)
+            MetalRuntime.purgeTextureIfStandalone(tF2.texture)
+            MetalRuntime.purgeTextureIfStandalone(tS3.texture)
+            MetalRuntime.purgeTextureIfStandalone(tL3.texture)
+            MetalRuntime.purgeTextureIfStandalone(tRcu1.texture)
+            MetalRuntime.purgeTextureIfStandalone(tSkip.texture)
+            MetalRuntime.purgeTextureIfStandalone(tRcu2.texture)
         }
-        MetalRuntime.purgeTextureIfStandalone(tRcu2.texture)
+        try executeSync { cb in
+            try self.encodeTokensToTex(cb: cb, feature: f2, startRow64: 0, dst: tF2, height: 64)
+            try self.encodeConv(cb: cb, conv: proj2, src: tF2, dst: tS3)
+            try self.encodeConv(cb: cb, conv: l3Conv, src: tS3, dst: tL3)
+            // resConfUnit1: relu -> conv1 -> conv2 -> residual add (into tRcu1)
+            try self.encodeTexRelu(cb: cb, src: tL3, dst: tSkip)
+            try self.encodeConv(cb: cb, conv: rcu1C1, src: tSkip, dst: tRcu1)
+            try self.encodeConv(cb: cb, conv: rcu1C2, src: tRcu1, dst: tSkip)
+            try self.encodeTexAdd(cb: cb, a: tL3, b: tSkip, dst: tRcu1)
+            try self.encodeTexAdd(cb: cb, a: path4At64, b: tRcu1, dst: tSkip)
+            // resConfUnit2: relu -> conv1 -> conv2 -> residual add (into tRcu2)
+            try self.encodeTexRelu(cb: cb, src: tSkip, dst: tL3)
+            try self.encodeConv(cb: cb, conv: rcu2C1, src: tL3, dst: tRcu2)
+            try self.encodeConv(cb: cb, conv: rcu2C2, src: tRcu2, dst: tL3)
+            try self.encodeTexAdd(cb: cb, a: tSkip, b: tL3, dst: tRcu2)
+            try self.encodeConv(cb: cb, conv: outConv, src: tRcu2, dst: path3At64)
+        }
         return path3At64
     }
 
@@ -360,9 +369,11 @@ final class DPTDecoder {
         f1: DINOv3Encoder.Feature,
         path3At64: MPSImage
     ) throws -> MPSImage {
-        // 8-strip power-of-2 tiling (16@64 -> 32@128, halo=4@64=8@128 >= 5 receptive field).
-        // Eliminates the 16 MiB tS2_128 and 32 MiB full-128 RCU spikes while staying bit-exact.
-        let (h64, scale2Plans) = Self.makeScale2StripPlans(stripCount: 8)
+        // Strip-tiled Scale 2 in ONE command buffer: stripCount 2 for FP16
+        // (h64=40, 1.25x halo vs 2.00x at 8 strips) or 4 for FP32/mixed.
+        // All strip working textures are allocated once and reused.
+        let stripCount = runtime.precision.isFP16Activation ? 2 : 4
+        let (h64, scale2Plans) = Self.makeScale2StripPlans(stripCount: stripCount)
         let h128 = h64 * 2
 
         let (proj1, proj1Owned) = try preparer.makeConv(weightName: "seg_head.projects.1.weight", biasName: "seg_head.projects.1.bias")
@@ -380,81 +391,70 @@ final class DPTDecoder {
         }
 
         let path2At128 = try runtime.makeTextureImage(width: 128, height: 128, channels: 256)
-        for plan in scale2Plans {
-            try autoreleasepool {
-                let tB = try runtime.makeTextureImage(width: 128, height: h128, channels: 256)
-                defer { MetalRuntime.purgeTextureIfStandalone(tB.texture) }
+        let tF1 = try runtime.makeTextureImage(width: 64, height: h64, channels: 768)
+        let tS2_64 = try runtime.makeTextureImage(width: 64, height: h64, channels: 512)
+        let tPsIn = try runtime.makeTextureImage(width: 64, height: h64, channels: 2048)
+        let tS2_128 = try runtime.makeTextureImage(width: 128, height: h128, channels: 512)
+        let tB = try runtime.makeTextureImage(width: 128, height: h128, channels: 256)
+        let tA = try runtime.makeTextureImage(width: 128, height: h128, channels: 256)
+        let tC = try runtime.makeTextureImage(width: 128, height: h128, channels: 256)
+        defer {
+            MetalRuntime.purgeTextureIfStandalone(tF1.texture)
+            MetalRuntime.purgeTextureIfStandalone(tS2_64.texture)
+            MetalRuntime.purgeTextureIfStandalone(tPsIn.texture)
+            MetalRuntime.purgeTextureIfStandalone(tS2_128.texture)
+            MetalRuntime.purgeTextureIfStandalone(tB.texture)
+            MetalRuntime.purgeTextureIfStandalone(tA.texture)
+            MetalRuntime.purgeTextureIfStandalone(tC.texture)
+        }
 
-                try autoreleasepool {
-                    let tF1 = try runtime.makeTextureImage(width: 64, height: h64, channels: 768)
-                    let tS2_64 = try runtime.makeTextureImage(width: 64, height: h64, channels: 512)
-                    let tPsIn = try runtime.makeTextureImage(width: 64, height: h64, channels: 2048)
-                    let tS2_128 = try runtime.makeTextureImage(width: 128, height: h128, channels: 512)
-                    defer {
-                        MetalRuntime.purgeTextureIfStandalone(tF1.texture)
-                        MetalRuntime.purgeTextureIfStandalone(tS2_64.texture)
-                        MetalRuntime.purgeTextureIfStandalone(tPsIn.texture)
-                        MetalRuntime.purgeTextureIfStandalone(tS2_128.texture)
-                    }
-                    try executeSync { cb in
-                        try self.encodeTokensToTex(cb: cb, feature: f1, startRow64: plan.inputStartRow64, dst: tF1, height: h64)
-                        try self.encodeConv(cb: cb, conv: proj1, src: tF1, dst: tS2_64)
-                        try self.encodeConv(cb: cb, conv: r1Conv, src: tS2_64, dst: tPsIn)
-                        try self.encodePixelShuffleBias(cb: cb, src: tPsIn, dst: tS2_128, biasBuf: r1Bias, scale: 2, applyRelu: false)
-                        try self.encodeConv(cb: cb, conv: l2Conv, src: tS2_128, dst: tB)
-                    }
-                }
-
-                let tA = try runtime.makeTextureImage(width: 128, height: h128, channels: 256)
-                let tC = try runtime.makeTextureImage(width: 128, height: h128, channels: 256)
-                let tP3Strip = try runtime.makeTextureImage(width: 64, height: h64, channels: 256)
-                defer {
-                    MetalRuntime.purgeTextureIfStandalone(tA.texture)
-                    MetalRuntime.purgeTextureIfStandalone(tC.texture)
-                    MetalRuntime.purgeTextureIfStandalone(tP3Strip.texture)
-                }
-                try executeSync { cb in
-                    try self.encodeTexRelu(cb: cb, src: tB, dst: tA)
-                    try self.encodeConv(cb: cb, conv: rcu1C1, src: tA, dst: tC)
-                    try self.encodeConv(cb: cb, conv: rcu1C2, src: tC, dst: tA)
-                    try self.encodeTexAdd(cb: cb, a: tB, b: tA, dst: tC)
-                    try self.encodeTexCopyRows(cb: cb, src: path3At64, dst: tP3Strip, srcStartRow: plan.inputStartRow64)
-                    try self.encodeBilinear2x(cb: cb, src: tP3Strip, dst: tA)
-                    try self.encodeTexAdd(cb: cb, a: tA, b: tC, dst: tB)
-                    try self.encodeTexRelu(cb: cb, src: tB, dst: tA)
-                    try self.encodeConv(cb: cb, conv: rcu2C1, src: tA, dst: tC)
-                    try self.encodeConv(cb: cb, conv: rcu2C2, src: tC, dst: tA)
-                    try self.encodeTexAdd(cb: cb, a: tB, b: tA, dst: tC)
-                    try self.encodeConv(cb: cb, conv: outConv2, src: tC, dst: tA)
-                    try self.encodeTexCopyRows(
-                        cb: cb,
-                        src: tA,
-                        dst: path2At128,
-                        srcStartRow: plan.validOutputStartRow128,
-                        dstStartRow: plan.globalOutputStartRow128,
-                        rowCount: plan.validOutputHeight128
-                    )
-                }
+        try executeSync { cb in
+            for plan in scale2Plans {
+                try self.encodeTokensToTex(cb: cb, feature: f1, startRow64: plan.inputStartRow64, dst: tF1, height: h64)
+                try self.encodeConv(cb: cb, conv: proj1, src: tF1, dst: tS2_64)
+                try self.encodeConv(cb: cb, conv: r1Conv, src: tS2_64, dst: tPsIn)
+                try self.encodePixelShuffleBias(cb: cb, src: tPsIn, dst: tS2_128, biasBuf: r1Bias, scale: 2, applyRelu: false)
+                try self.encodeConv(cb: cb, conv: l2Conv, src: tS2_128, dst: tB)
+                // resConfUnit1: relu -> conv1 -> conv2 -> residual add into tC
+                try self.encodeTexRelu(cb: cb, src: tB, dst: tA)
+                try self.encodeConv(cb: cb, conv: rcu1C1, src: tA, dst: tC)
+                try self.encodeConv(cb: cb, conv: rcu1C2, src: tC, dst: tA)
+                try self.encodeTexAdd(cb: cb, a: tB, b: tA, dst: tC)
+                // Fused skip: tC = (tB + tA) + bilinear2x(path3At64, offset) ; tA = relu(tC)
+                try self.encodeRCUSkipBilinearRelu(
+                    cb: cb, a: tB, b: tA, coarse: path3At64,
+                    coarseRowOffset: plan.inputStartRow64,
+                    dstSkip: tC, dstRelu: tA)
+                // resConfUnit2: relu -> conv1 -> conv2 -> residual add into tC
+                try self.encodeConv(cb: cb, conv: rcu2C1, src: tA, dst: tB)
+                try self.encodeConv(cb: cb, conv: rcu2C2, src: tB, dst: tA)
+                try self.encodeTexAdd(cb: cb, a: tC, b: tA, dst: tC)
+                try self.encodeConv(cb: cb, conv: outConv2, src: tC, dst: tA)
+                try self.encodeTexCopyRows(
+                    cb: cb, src: tA, dst: path2At128,
+                    srcStartRow: plan.validOutputStartRow128,
+                    dstStartRow: plan.globalOutputStartRow128,
+                    rowCount: plan.validOutputHeight128
+                )
             }
         }
         return path2At128
     }
 
-    // MARK: - Stage 2+3 Fused: 16-Strip Fine + 4x Sub-Strip Tail (Zero path1Buf, <= 33 MiB heap!)
-
-    /// The fused tail computes all three candidate heads; the
-    /// single-mask entry point picks `candidates[selected]`.
-    /// Single-mask entry points keep `runMaskBytes`.
-
     private func runFusedFineAndTailImpl(
         feature0: DINOv3Encoder.Feature,
         path2At128: MPSImage,
-        headOverride: Int? = nil
+        headOverride: Int? = nil,
+        singleMaskOnly: Bool = true
     ) throws -> ([Data], Int) {
-        let (h64, finePlans) = Self.makeFineStripPlans(stripCount: 16)
-        let h128 = h64 * 2
+        let isFP16 = runtime.precision.isFP16Activation
+        // Single-head hot path: 8 Fine strips (h64=12, h256=48, 1.50x halo)
+        // and 2 Tail sub-strips (subH256=22, 1.375x halo). All-heads path:
+        // same tiling, all 3 heads written into one 3 MiB output buffer.
+        let fineStripCount = isFP16 ? 8 : 8
+        let (h64, finePlans) = Self.makeFineStripPlans(stripCount: fineStripCount)
         let h256 = h64 * 4
-        let subCount = 8
+        let maskSize = BEN3ModelSpec.inputSize * BEN3ModelSpec.inputSize
 
         let (proj0, proj0Owned) = try preparer.makeConv(weightName: "seg_head.projects.0.weight", biasName: "seg_head.projects.0.bias")
         let (resize0, resize0Owned) = try preparer.makeResizePixelShuffleConv(weightName: "seg_head.resize_layers.0.weight", stride: 4)
@@ -465,7 +465,6 @@ final class DPTDecoder {
         let (rcu2C1, rcu2C1Owned) = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet1.resConfUnit2.conv1", applyRelu: true)
         let (rcu2C2, rcu2C2Owned) = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet1.resConfUnit2.conv2", applyRelu: false)
         let (outConv1, outConv1Owned) = try preparer.makeConv(weightName: "seg_head.scratch.refinenet1.out_conv.weight", biasName: "seg_head.scratch.refinenet1.out_conv.bias")
-
         let (tailConv1, tailConv1Owned) = try preparer.makeConv(weightName: "seg_head.mask_head.output_conv1.weight", biasName: "seg_head.mask_head.output_conv1.bias")
         let (tailUp0, tailUp0Owned) = try preparer.makeUpsample3x3Conv(weightName: "seg_head.mask_head.upsample_2x.0.weight")
         let tailUp0Bias = try preparer.makeFloatBuffer(name: "seg_head.mask_head.upsample_2x.0.bias", expected: 64)
@@ -483,7 +482,6 @@ final class DPTDecoder {
             head2Weights.append(try preparer.readFloatVector(name: "seg_head.mask_head.mask_heads.\(h).2.weight", expected: 32))
             head2Biases.append(try preparer.readFloatVector(name: "seg_head.mask_head.mask_heads.\(h).2.bias", expected: 1)[0])
         }
-
         defer {
             preparer.release(proj0, owned: proj0Owned); preparer.release(resize0, owned: resize0Owned); MetalRuntime.purgeBufferIfStandalone(resize0Bias)
             preparer.release(layer1Rn, owned: layer1RnOwned); preparer.release(rcu1C1, owned: rcu1C1Owned); preparer.release(rcu1C2, owned: rcu1C2Owned); preparer.release(rcu2C1, owned: rcu2C1Owned); preparer.release(rcu2C2, owned: rcu2C2Owned); preparer.release(outConv1, owned: outConv1Owned)
@@ -491,164 +489,149 @@ final class DPTDecoder {
             for hc in head0Convs { preparer.release(hc.conv, owned: hc.owned) }
         }
 
-        let sumBuf = try runtime.makeSharedBuffer(byteLength: 256 * MemoryLayout<Float>.size)
-        let u8Buf = try runtime.makeSharedBuffer(byteLength: BEN3ModelSpec.candidateMaskCount * 8 * BEN3ModelSpec.inputSize)
-        defer {
-            MetalRuntime.purgeBufferIfStandalone(sumBuf)
-            MetalRuntime.purgeBufferIfStandalone(u8Buf)
-        }
-
-        let maskSize = BEN3ModelSpec.inputSize * BEN3ModelSpec.inputSize
-        var candidateMasks = (0..<BEN3ModelSpec.candidateMaskCount).map { _ in Data(count: maskSize) }
-        var accumSum = [Double](repeating: 0, count: 256)
-
-        for plan in finePlans {
-            try autoreleasepool {
-            let tPath1Strip = try runtime.makeTextureImage(width: 256, height: h256, channels: 256)
-            defer { MetalRuntime.purgeTextureIfStandalone(tPath1Strip.texture) }
-
-            try autoreleasepool {
-                let tA = try runtime.makeTextureImage(width: 256, height: h256, channels: 256)
-                defer { MetalRuntime.purgeTextureIfStandalone(tA.texture) }
-
-                try autoreleasepool {
-                    let tF0 = try runtime.makeTextureImage(width: 64, height: h64, channels: 768)
-                    let tP0 = try runtime.makeTextureImage(width: 64, height: h64, channels: 256)
-                    let tPsIn = try runtime.makeTextureImage(width: 64, height: h64, channels: 4096)
-                    defer {
-                        MetalRuntime.purgeTextureIfStandalone(tF0.texture)
-                        MetalRuntime.purgeTextureIfStandalone(tP0.texture)
-                        MetalRuntime.purgeTextureIfStandalone(tPsIn.texture)
-                    }
-                    try executeSync { cb in
-                        try self.encodeTokensToTex(cb: cb, feature: feature0, startRow64: plan.inputStartRow64, dst: tF0, height: h64)
-                        try self.encodeConv(cb: cb, conv: proj0, src: tF0, dst: tP0)
-                        try self.encodeConv(cb: cb, conv: resize0, src: tP0, dst: tPsIn)
-                        try self.encodePixelShuffleBias(cb: cb, src: tPsIn, dst: tA, biasBuf: resize0Bias, scale: 4, applyRelu: false)
-                    }
-                }
-
-                let tB = try runtime.makeTextureImage(width: 256, height: h256, channels: 256)
-                let tC = try runtime.makeTextureImage(width: 256, height: h256, channels: 256)
-                let tP2Strip = try runtime.makeTextureImage(width: 128, height: h128, channels: 256)
-                defer {
-                    MetalRuntime.purgeTextureIfStandalone(tB.texture)
-                    MetalRuntime.purgeTextureIfStandalone(tC.texture)
-                    MetalRuntime.purgeTextureIfStandalone(tP2Strip.texture)
-                }
-                try executeSync { cb in
-                    try self.encodeConv(cb: cb, conv: layer1Rn, src: tA, dst: tB)
-                    try self.encodeTexRelu(cb: cb, src: tB, dst: tA)
-                    try self.encodeConv(cb: cb, conv: rcu1C1, src: tA, dst: tC)
-                    try self.encodeConv(cb: cb, conv: rcu1C2, src: tC, dst: tA)
-                    try self.encodeTexAdd(cb: cb, a: tB, b: tA, dst: tC)
-                    try self.encodeTexCopyRows(cb: cb, src: path2At128, dst: tP2Strip, srcStartRow: plan.inputStartRow64 * 2)
-                    try self.encodeBilinear2x(cb: cb, src: tP2Strip, dst: tA)
-                    try self.encodeTexAdd(cb: cb, a: tA, b: tC, dst: tB)
-                    try self.encodeTexRelu(cb: cb, src: tB, dst: tA)
-                    try self.encodeConv(cb: cb, conv: rcu2C1, src: tA, dst: tC)
-                    try self.encodeConv(cb: cb, conv: rcu2C2, src: tC, dst: tA)
-                    try self.encodeTexAdd(cb: cb, a: tB, b: tA, dst: tC)
-                    try self.encodeConv(cb: cb, conv: outConv1, src: tC, dst: tPath1Strip)
-                    try self.encodeMaskedChannelSum(
-                        cb: cb,
-                        src: tPath1Strip,
-                        outSum: sumBuf,
-                        validStart: plan.validOutputStartRow256,
-                        validEnd: plan.validOutputStartRow256 + plan.validOutputHeight256
-                    )
-                }
-
-                let sumPtr = sumBuf.contents().assumingMemoryBound(to: Float.self)
-                for c in 0..<256 {
-                    accumSum[c] += Double(sumPtr[c])
-                }
-            }
-
-            // Power-of-2 GPU-tile-aligned Tail sub-strips (8@256 -> 16@512 -> 32@1024, 1.00x tile alignment!).
-            let (subH256, subPlans) = Self.makeTailSubStripPlans(finePlan: plan, fineHeight256: h256, subCount: subCount)
-            let subH512 = subH256 * 2
-            let subH1024 = subH256 * 4
-
-            for subPlan in subPlans {
-                try autoreleasepool {
-                    let stripBytes = subPlan.validOutputHeight1024 * BEN3ModelSpec.inputSize
-                    let tPs = try runtime.makeTextureImage(width: 1024, height: subH1024, channels: 64)
-                    defer { MetalRuntime.purgeTextureIfStandalone(tPs.texture) }
-
-                    try autoreleasepool {
-                        let tSub = try runtime.makeTextureImage(width: 256, height: subH256, channels: 256)
-                        let t512A = try runtime.makeTextureImage(width: 512, height: subH512, channels: 256)
-                        let tC1 = try runtime.makeTextureImage(width: 512, height: subH512, channels: 128)
-                        defer {
-                            MetalRuntime.purgeTextureIfStandalone(tSub.texture)
-                            MetalRuntime.purgeTextureIfStandalone(t512A.texture)
-                            MetalRuntime.purgeTextureIfStandalone(tC1.texture)
-                        }
-                        try executeSync { cb in
-                            try self.encodeTexCopyRows(cb: cb, src: tPath1Strip, dst: tSub, srcStartRow: subPlan.localInputStartRow256)
-                            try self.encodeBilinear2x(cb: cb, src: tSub, dst: t512A)
-                            try self.encodeConv(cb: cb, conv: tailConv1, src: t512A, dst: tC1)
-                            try self.encodeConv(cb: cb, conv: tailUp0, src: tC1, dst: t512A)
-                            try self.encodePixelShuffleBias(cb: cb, src: t512A, dst: tPs, biasBuf: tailUp0Bias, scale: 2, applyRelu: true)
-                        }
-                    }
-
-                    let tU2 = try runtime.makeTextureImage(width: 1024, height: subH1024, channels: 64)
-                    let tH0 = try runtime.makeTextureImage(width: 1024, height: subH1024, channels: 32)
-                    defer {
-                        MetalRuntime.purgeTextureIfStandalone(tU2.texture)
-                        MetalRuntime.purgeTextureIfStandalone(tH0.texture)
-                    }
-                    try executeSync { cb in
-                        try self.encodeConv(cb: cb, conv: tailUp2, src: tPs, dst: tU2)
-                        for h in 0..<BEN3ModelSpec.candidateMaskCount {
-                            try self.encodeConv(cb: cb, conv: head0Convs[h].conv, src: tU2, dst: tH0)
-                            try self.encodeHead1x1SigmoidU8(
-                                cb: cb,
-                                src: tH0,
-                                dst: u8Buf,
-                                dstOffset: h * stripBytes,
-                                weights32: head2Weights[h],
-                                bias: head2Biases[h],
-                                validStart: subPlan.validOutputStartRow1024,
-                                validHeight: subPlan.validOutputHeight1024
-                            )
-                        }
-                    }
-
-                    let dstRowOffset = subPlan.globalOutputStartRow1024 * BEN3ModelSpec.inputSize
-                    for h in 0..<BEN3ModelSpec.candidateMaskCount {
-                        candidateMasks[h].withUnsafeMutableBytes { dstRaw in
-                            guard let dstBase = dstRaw.baseAddress else { return }
-                            memcpy(
-                                dstBase.advanced(by: dstRowOffset),
-                                u8Buf.contents().advanced(by: h * stripBytes),
-                                stripBytes
-                            )
-                        }
-                    }
-                }
-            }
-            }
-        }
-
-        let invArea = 1.0 / Double(256 * 256)
-        let pooled = accumSum.map { Float($0 * invArea) }
-        // A fixed head override skips the classifier entirely; validate it
-        // here too so an out-of-range index fails cleanly instead of trapping.
-        let selectedHeadIndex: Int
+        // Determine the heads to compute up front when the override is known.
+        let knownHeads: [Int]?
         if let headOverride {
             guard (0..<BEN3ModelSpec.candidateMaskCount).contains(headOverride) else {
                 throw DecoderError.invalidHeadOverride(headOverride)
             }
-            selectedHeadIndex = headOverride
+            knownHeads = [headOverride]
         } else {
+            knownHeads = nil
+        }
+        // Unknown head (single-mask, no override): only the selected head is
+        // produced, into slot 0 of the output buffer; the Tail runs after the
+        // classifier decides.
+        let outputHeads = knownHeads ?? (singleMaskOnly ? [0] : Array(0..<BEN3ModelSpec.candidateMaskCount))
+        let outBuf = try runtime.makeSharedBuffer(byteLength: outputHeads.count * maskSize)
+        defer { MetalRuntime.purgeBufferIfStandalone(outBuf) }
+        let sumBuf = try runtime.makeSharedBuffer(byteLength: finePlans.count * 256 * MemoryLayout<Float>.size)
+        defer { MetalRuntime.purgeBufferIfStandalone(sumBuf) }
+
+        // ---- Fine: all strips in ONE command buffer into a full path1 ----
+        let path1 = try runtime.makeTextureImage(width: 256, height: 256, channels: 256)
+        defer { MetalRuntime.purgeTextureIfStandalone(path1.texture) }
+        let tF0 = try runtime.makeTextureImage(width: 64, height: h64, channels: 768)
+        let tP0 = try runtime.makeTextureImage(width: 64, height: h64, channels: 256)
+        let tPsIn = try runtime.makeTextureImage(width: 64, height: h64, channels: 4096)
+        let tA = try runtime.makeTextureImage(width: 256, height: h256, channels: 256)
+        let tB = try runtime.makeTextureImage(width: 256, height: h256, channels: 256)
+        let tC = try runtime.makeTextureImage(width: 256, height: h256, channels: 256)
+        defer {
+            MetalRuntime.purgeTextureIfStandalone(tF0.texture)
+            MetalRuntime.purgeTextureIfStandalone(tP0.texture)
+            MetalRuntime.purgeTextureIfStandalone(tPsIn.texture)
+            MetalRuntime.purgeTextureIfStandalone(tA.texture)
+            MetalRuntime.purgeTextureIfStandalone(tB.texture)
+            MetalRuntime.purgeTextureIfStandalone(tC.texture)
+        }
+        try executeSync { cb in
+            for plan in finePlans {
+                try self.encodeTokensToTex(cb: cb, feature: feature0, startRow64: plan.inputStartRow64, dst: tF0, height: h64)
+                try self.encodeConv(cb: cb, conv: proj0, src: tF0, dst: tP0)
+                try self.encodeConv(cb: cb, conv: resize0, src: tP0, dst: tPsIn)
+                try self.encodePixelShuffleBias(cb: cb, src: tPsIn, dst: tA, biasBuf: resize0Bias, scale: 4, applyRelu: false)
+                try self.encodeConv(cb: cb, conv: layer1Rn, src: tA, dst: tB)
+                try self.encodeTexRelu(cb: cb, src: tB, dst: tA)
+                try self.encodeConv(cb: cb, conv: rcu1C1, src: tA, dst: tC)
+                try self.encodeConv(cb: cb, conv: rcu1C2, src: tC, dst: tA)
+                try self.encodeTexAdd(cb: cb, a: tB, b: tA, dst: tC)
+                // Fused skip: tC = (tB + tA) + bilinear2x(path2At128, offset);
+                // tA = relu(tC). path2At128 rows are inputStartRow64*2..+h64*2.
+                try self.encodeRCUSkipBilinearRelu(
+                    cb: cb, a: tB, b: tA, coarse: path2At128,
+                    coarseRowOffset: plan.inputStartRow64 * 2,
+                    dstSkip: tC, dstRelu: tA)
+                try self.encodeConv(cb: cb, conv: rcu2C1, src: tA, dst: tB)
+                try self.encodeConv(cb: cb, conv: rcu2C2, src: tB, dst: tA)
+                try self.encodeTexAdd(cb: cb, a: tC, b: tA, dst: tC)
+                try self.encodeConv(cb: cb, conv: outConv1, src: tC, dst: tA)
+                try self.encodeTexCopyRows(
+                    cb: cb, src: tA, dst: path1,
+                    srcStartRow: plan.validOutputStartRow256, dstStartRow: plan.globalOutputStartRow256,
+                    rowCount: plan.validOutputHeight256)
+            }
+        }
+        // Fine strips are assembled into the full path1 above; sums are
+        // computed in a second pass over the completed path1.
+        try executeSync { cb in
+            for (stripIdx, plan) in finePlans.enumerated() {
+                try self.encodeMaskedChannelSum(
+                    cb: cb, src: path1, outSum: sumBuf,
+                    validStart: plan.globalOutputStartRow256,
+                    validEnd: plan.globalOutputStartRow256 + plan.validOutputHeight256,
+                    outOffset: stripIdx * 256)
+            }
+        }
+        let sumPtr = sumBuf.contents().assumingMemoryBound(to: Float.self)
+        var accumSum = [Double](repeating: 0, count: 256)
+        for stripIdx in 0..<finePlans.count {
+            for c in 0..<256 { accumSum[c] += Double(sumPtr[stripIdx * 256 + c]) }
+        }
+        let selectedHeadIndex: Int
+        if let knownHeads { selectedHeadIndex = knownHeads[0] }
+        else {
+            let invArea = 1.0 / Double(256 * 256)
+            let pooled = accumSum.map { Float($0 * invArea) }
             selectedHeadIndex = try runClassifierHeadCPU(pooled: pooled)
         }
+        let tailHeads = knownHeads ?? (singleMaskOnly ? [selectedHeadIndex] : Array(0..<BEN3ModelSpec.candidateMaskCount))
+        // When the classifier decided, the output buffer was allocated for a
+        // single head at index 0; map head -> output slot via tailHeads order.
+
+        // ---- Tail: all fine strips x 2 sub-strips in ONE command buffer ----
+        let subCount = 2
+        let (subH256, _) = Self.makeTailSubStripPlans(finePlan: finePlans[0], fineHeight256: h256, subCount: subCount)
+        let subH512 = subH256 * 2
+        let subH1024 = subH256 * 4
+        let t512A = try runtime.makeTextureImage(width: 512, height: subH512, channels: 256)
+        let tC1 = try runtime.makeTextureImage(width: 512, height: subH512, channels: 128)
+        let tPs = try runtime.makeTextureImage(width: 1024, height: subH1024, channels: 64)
+        let tU2 = try runtime.makeTextureImage(width: 1024, height: subH1024, channels: 64)
+        let tH0 = try runtime.makeTextureImage(width: 1024, height: subH1024, channels: 32)
+        defer {
+            MetalRuntime.purgeTextureIfStandalone(t512A.texture)
+            MetalRuntime.purgeTextureIfStandalone(tC1.texture)
+            MetalRuntime.purgeTextureIfStandalone(tPs.texture)
+            MetalRuntime.purgeTextureIfStandalone(tU2.texture)
+            MetalRuntime.purgeTextureIfStandalone(tH0.texture)
+        }
+        try executeSync { cb in
+            for finePlan in finePlans {
+                let (_, subPlans) = Self.makeTailSubStripPlans(finePlan: finePlan, fineHeight256: h256, subCount: subCount)
+                for subPlan in subPlans {
+                    try self.encodeBilinear2x(cb: cb, src: path1, dst: t512A, srcRowOffset: finePlan.inputStartRow64 * 4 + subPlan.localInputStartRow256, srcHeight: subH256)
+                    try self.encodeConv(cb: cb, conv: tailConv1, src: t512A, dst: tC1)
+                    try self.encodeConv(cb: cb, conv: tailUp0, src: tC1, dst: t512A)
+                    try self.encodePixelShuffleBias(cb: cb, src: t512A, dst: tPs, biasBuf: tailUp0Bias, scale: 2, applyRelu: true)
+                    try self.encodeConv(cb: cb, conv: tailUp2, src: tPs, dst: tU2)
+                    for (slot, head) in tailHeads.enumerated() {
+                        try self.encodeConv(cb: cb, conv: head0Convs[head].conv, src: tU2, dst: tH0)
+                        try self.encodeHead1x1SigmoidU8(
+                            cb: cb, src: tH0, dst: outBuf,
+                            dstOffset: slot * maskSize + subPlan.globalOutputStartRow1024 * BEN3ModelSpec.inputSize,
+                            weights32: head2Weights[head], bias: head2Biases[head],
+                            validStart: subPlan.validOutputStartRow1024,
+                            validHeight: subPlan.validOutputHeight1024)
+                    }
+                }
+            }
+        }
+        // Copy the output buffer into Data masks.
+        var candidateMasks = (0..<BEN3ModelSpec.candidateMaskCount).map { _ in Data(count: maskSize) }
+        let outPtr = outBuf.contents()
+        UnsafeRawBufferPointer(start: outPtr, count: outBuf.length).withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            for (slot, head) in tailHeads.enumerated() {
+                candidateMasks[head].withUnsafeMutableBytes { dstRaw in
+                    guard let dstBase = dstRaw.baseAddress else { return }
+                    memcpy(dstBase, base.advanced(by: slot * maskSize), maskSize)
+                }
+            }
+        }
+        MetalRuntime.purgeTextureIfStandalone(path1.texture)
         return (candidateMasks, selectedHeadIndex)
     }
-
 
 
     // MARK: - Residual Conv Unit & Classifier Head
@@ -794,7 +777,7 @@ final class DPTDecoder {
             let curHW = curH * outW
 
             let imEnc = try MetalRuntime.makeComputeEncoder(on: cb, label: "im2col")
-            imEnc.setComputePipelineState(kernels.texIm2ColF32)
+            imEnc.setComputePipelineState(kernels.texIm2Col)
             imEnc.setTexture(src.texture, index: 0)
             imEnc.setBuffer(colBuf, offset: 0, index: 0)
             var cinU = UInt32(conv.cin); var rowU = UInt32(row); var curHU = UInt32(curH)
@@ -822,7 +805,7 @@ final class DPTDecoder {
             mm.encode(commandBuffer: cb, leftMatrix: wMat, rightMatrix: colMat, resultMatrix: outMat)
 
             let wrEnc = try MetalRuntime.makeComputeEncoder(on: cb, label: "nchwBiasReluToTex")
-            wrEnc.setComputePipelineState(kernels.nchwBiasReluToTexF32)
+            wrEnc.setComputePipelineState(kernels.nchwBiasReluToTex)
             wrEnc.setBuffer(outBuf, offset: 0, index: 0)
             wrEnc.setBuffer(dummyBias, offset: 0, index: 1)
             wrEnc.setTexture(dst.texture, index: 0)
@@ -857,7 +840,7 @@ final class DPTDecoder {
         let k = runtime.kernels
         if let scalesBuf = feature.channelScales {
             let byteOffset = feature.patchByteOffset + startRow64 * 64 * BEN3ModelSpec.hiddenSize
-            enc.setComputePipelineState(k.tokensI8ToTexF16)
+            enc.setComputePipelineState(k.tokensI8ToTex)
             enc.setBuffer(feature.buffer, offset: byteOffset, index: 0)
             enc.setBuffer(scalesBuf, offset: 0, index: 1)
             enc.setTexture(dst.texture, index: 0)
@@ -866,7 +849,7 @@ final class DPTDecoder {
         } else {
             let elemBytes = runtime.precision.elementByteSize
             let byteOffset = feature.patchByteOffset + startRow64 * 64 * BEN3ModelSpec.hiddenSize * elemBytes
-            enc.setComputePipelineState(runtime.precision.isFP16Activation ? k.tokensToTexF16 : k.tokensToTexF32)
+            enc.setComputePipelineState(k.tokensToTex)
             enc.setBuffer(feature.buffer, offset: byteOffset, index: 0)
             enc.setTexture(dst.texture, index: 0)
             var hU = UInt32(height)
@@ -879,7 +862,7 @@ final class DPTDecoder {
     private func encodeTexRelu(cb: MTLCommandBuffer, src: MPSImage, dst: MPSImage) throws {
         let enc = try MetalRuntime.makeComputeEncoder(on: cb, label: "texRelu")
         let k = runtime.kernels
-        enc.setComputePipelineState(runtime.precision.isFP16Activation ? k.texReluF16 : k.texReluF32)
+        enc.setComputePipelineState(k.texRelu)
         enc.setTexture(src.texture, index: 0)
         enc.setTexture(dst.texture, index: 1)
         enc.dispatchThreads(MTLSize(width: dst.width, height: dst.height, depth: dst.texture.arrayLength), threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 4))
@@ -889,7 +872,7 @@ final class DPTDecoder {
     private func encodeTexAdd(cb: MTLCommandBuffer, a: MPSImage, b: MPSImage, dst: MPSImage) throws {
         let enc = try MetalRuntime.makeComputeEncoder(on: cb, label: "texAdd")
         let k = runtime.kernels
-        enc.setComputePipelineState(runtime.precision.isFP16Activation ? k.texAddF16 : k.texAddF32)
+        enc.setComputePipelineState(k.texAdd)
         enc.setTexture(a.texture, index: 0)
         enc.setTexture(b.texture, index: 1)
         enc.setTexture(dst.texture, index: 2)
@@ -897,12 +880,43 @@ final class DPTDecoder {
         enc.endEncoding()
     }
 
-    private func encodeBilinear2x(cb: MTLCommandBuffer, src: MPSImage, dst: MPSImage) throws {
+    /// Fused RCU skip: dstSkip = a + b + bilinear2x(coarse, coarseRowOffset);
+    /// dstRelu = max(dstSkip, 0). One kernel pass instead of five.
+    private func encodeRCUSkipBilinearRelu(
+        cb: MTLCommandBuffer,
+        a: MPSImage,
+        b: MPSImage,
+        coarse: MPSImage,
+        coarseRowOffset: Int,
+        dstSkip: MPSImage,
+        dstRelu: MPSImage
+    ) throws {
+        let enc = try MetalRuntime.makeComputeEncoder(on: cb, label: "rcuSkipBilinearRelu")
+        let k = runtime.kernels
+        enc.setComputePipelineState(k.texRCUSkipBilinearRelu)
+        enc.setTexture(a.texture, index: 0)
+        enc.setTexture(b.texture, index: 1)
+        enc.setTexture(coarse.texture, index: 2)
+        enc.setTexture(dstSkip.texture, index: 3)
+        enc.setTexture(dstRelu.texture, index: 4)
+        var offU = UInt32(coarseRowOffset)
+        enc.setBytes(&offU, length: 4, index: 0)
+        var hU = UInt32(dstSkip.height / 2)
+        enc.setBytes(&hU, length: 4, index: 1)
+        enc.dispatchThreads(MTLSize(width: dstSkip.width, height: dstSkip.height, depth: dstSkip.texture.arrayLength), threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 4))
+        enc.endEncoding()
+    }
+
+    private func encodeBilinear2x(cb: MTLCommandBuffer, src: MPSImage, dst: MPSImage, srcRowOffset: Int = 0, srcHeight: Int? = nil) throws {
         let enc = try MetalRuntime.makeComputeEncoder(on: cb, label: "bilinear2x")
         let k = runtime.kernels
-        enc.setComputePipelineState(runtime.precision.isFP16Activation ? k.texBilinear2xF16 : k.texBilinear2xF32)
+        enc.setComputePipelineState(k.texBilinear2x)
         enc.setTexture(src.texture, index: 0)
         enc.setTexture(dst.texture, index: 1)
+        var offU = UInt32(srcRowOffset)
+        enc.setBytes(&offU, length: 4, index: 0)
+        var hU = UInt32(srcHeight ?? src.height)
+        enc.setBytes(&hU, length: 4, index: 1)
         enc.dispatchThreads(MTLSize(width: dst.width, height: dst.height, depth: dst.texture.arrayLength), threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 4))
         enc.endEncoding()
     }
@@ -918,7 +932,7 @@ final class DPTDecoder {
     ) throws {
         let enc = try MetalRuntime.makeComputeEncoder(on: cb, label: "pixelShuffleBias")
         let k = runtime.kernels
-        enc.setComputePipelineState(runtime.precision.isFP16Activation ? k.texPixelShuffleBiasF16 : k.texPixelShuffleBiasF32)
+        enc.setComputePipelineState(k.texPixelShuffleBias)
         enc.setTexture(src.texture, index: 0)
         enc.setTexture(dst.texture, index: 1)
         enc.setBuffer(biasBuf, offset: 0, index: 0)
@@ -944,7 +958,7 @@ final class DPTDecoder {
         let rows = rowCount ?? dst.height
         let enc = try MetalRuntime.makeComputeEncoder(on: cb, label: "texCopyRows")
         let k = runtime.kernels
-        enc.setComputePipelineState(runtime.precision.isFP16Activation ? k.texCopyRowsF16 : k.texCopyRowsF32)
+        enc.setComputePipelineState(k.texCopyRows)
         enc.setTexture(src.texture, index: 0)
         enc.setTexture(dst.texture, index: 1)
         var srU = UInt32(srcStartRow)
@@ -957,15 +971,16 @@ final class DPTDecoder {
         enc.endEncoding()
     }
 
-    private func encodeMaskedChannelSum(cb: MTLCommandBuffer, src: MPSImage, outSum: MTLBuffer, validStart: Int, validEnd: Int) throws {
+    private func encodeMaskedChannelSum(cb: MTLCommandBuffer, src: MPSImage, outSum: MTLBuffer, validStart: Int, validEnd: Int, outOffset: Int = 0) throws {
         let enc = try MetalRuntime.makeComputeEncoder(on: cb, label: "maskedChannelSum")
         let k = runtime.kernels
-        enc.setComputePipelineState(runtime.precision.isFP16Activation ? k.texMaskedChannelSumF16 : k.texMaskedChannelSumF32)
+        enc.setComputePipelineState(k.texMaskedChannelSum)
         enc.setTexture(src.texture, index: 0)
         enc.setBuffer(outSum, offset: 0, index: 0)
-        var sU = UInt32(validStart); var eU = UInt32(validEnd)
+        var sU = UInt32(validStart); var eU = UInt32(validEnd); var oU = UInt32(outOffset)
         enc.setBytes(&sU, length: 4, index: 1)
         enc.setBytes(&eU, length: 4, index: 2)
+        enc.setBytes(&oU, length: 4, index: 3)
         enc.dispatchThreadgroups(MTLSize(width: src.texture.arrayLength, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         enc.endEncoding()
     }
@@ -985,7 +1000,7 @@ final class DPTDecoder {
         }
         let enc = try MetalRuntime.makeComputeEncoder(on: cb, label: "head1x1SigmoidU8")
         let k = runtime.kernels
-        enc.setComputePipelineState(runtime.precision.isFP16Activation ? k.texHead1x1SigmoidU8F16 : k.texHead1x1SigmoidU8F32)
+        enc.setComputePipelineState(k.texHead1x1SigmoidU8)
         enc.setTexture(src.texture, index: 0)
         enc.setBuffer(dst, offset: dstOffset, index: 0)
         try weights32.withUnsafeBytes { wRaw in

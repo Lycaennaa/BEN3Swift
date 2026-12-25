@@ -94,6 +94,39 @@ final class BEN3WeightStore {
         }
     }
 
+    /// Zero-copy view of a packed tensor whose stored encoding already matches the
+    /// requested activation type. Returns nil for `.pth`, int8, mismatched types,
+    /// or when the pack's zero-copy Metal buffer could not be created.
+    func zeroCopyBuffer(named name: String, targetType: MPSDataType, device: MTLDevice) -> (buffer: MTLBuffer, offset: Int)? {
+        guard case .packed(let pack) = backing,
+              let entry = pack.entriesByName[name],
+              let packBuffer = pack.metalBuffer(for: device) else { return nil }
+        let matches = (entry.encoding == .float16 && targetType == .float16)
+            || (entry.encoding == .float32 && targetType == .float32)
+        guard matches, entry.dataOffset % 16 == 0,
+              entry.dataOffset >= 0, entry.dataByteLength >= 0,
+              entry.dataOffset <= packBuffer.length, entry.dataByteLength <= packBuffer.length - entry.dataOffset else {
+            return nil
+        }
+        return (packBuffer, entry.dataOffset)
+    }
+
+    /// Zero-copy descriptor for a group-64 per-channel INT8 tensor in a packed
+    /// pack, for GPU-side dequantization into an FP16 scratch buffer.
+    func zeroCopyInt8Descriptors(named name: String, device: MTLDevice) -> (buffer: MTLBuffer, dataOffset: Int, scaleOffset: Int, outer: Int, inner: Int)? {
+        guard case .packed(let pack) = backing,
+              let entry = pack.entriesByName[name],
+              entry.encoding == .int8PerChannel,
+              entry.shape.count >= 2,
+              let packBuffer = pack.metalBuffer(for: device) else { return nil }
+        let outer = entry.shape[0]
+        guard outer > 0, entry.elementCount % outer == 0 else { return nil }
+        let inner = entry.elementCount / outer
+        guard entry.dataOffset >= 0, entry.scaleOffset >= 0,
+              entry.dataOffset <= packBuffer.length, entry.scaleOffset <= packBuffer.length else { return nil }
+        return (packBuffer, entry.dataOffset, entry.scaleOffset, outer, inner)
+    }
+
     func copyTensor(
         named name: String,
         into buffer: MTLBuffer,

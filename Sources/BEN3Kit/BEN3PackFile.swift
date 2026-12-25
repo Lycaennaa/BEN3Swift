@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import Metal
 
 /// On-disk weight packing format for native `.ben3` model files.
 public enum BEN3PackFormat: String, Sendable, CaseIterable {
@@ -166,7 +167,10 @@ final class BEN3PackFile {
 
     private let mappedPtr: UnsafeRawPointer
     private let mappedLength: Int
+    private let mappedPageAlignedLength: Int
     private let prefetchGroup = DispatchGroup()
+    private let metalBufferLock = NSLock()
+    private var cachedMetalBuffer: (registryID: UInt64, buffer: MTLBuffer)?
 
     static func isPackFile(url: URL) -> Bool {
         let fd = open(url.path, O_RDONLY)
@@ -195,7 +199,12 @@ final class BEN3PackFile {
         }
 
         let length = Int(fileSize)
-        let raw = mmap(nil, length, PROT_READ, MAP_PRIVATE, fd, 0)
+        let pageSize = Int(getpagesize())
+        let mappedPageAlignedLength = ((length + pageSize - 1) / pageSize) * pageSize
+        // PROT_READ|PROT_WRITE + MAP_PRIVATE never modifies the file-backed pages
+        // (so they stay clean & evictable), but lets Metal create a zero-copy
+        // bytesNoCopy buffer over the mapping.
+        let raw = mmap(nil, length, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0)
         guard raw != MAP_FAILED, let ptr = raw else {
             throw PackError.truncatedOrCorrupt("mmap failed: \(String(cString: strerror(errno)))")
         }
@@ -270,20 +279,68 @@ final class BEN3PackFile {
         self.entriesByName = lookup
         self.mappedPtr = UnsafeRawPointer(ptr)
         self.mappedLength = length
+        self.mappedPageAlignedLength = mappedPageAlignedLength
         succeeded = true
     }
 
     deinit {
+        metalBufferLock.lock()
+        cachedMetalBuffer = nil
+        metalBufferLock.unlock()
         munmap(UnsafeMutableRawPointer(mutating: mappedPtr), mappedLength)
     }
 
+    /// Zero-copy Metal view of the whole pack file. The buffer borrows the mmap
+    /// lifetime (deallocator: nil), so callers must not retain it past the pack.
+    /// Cached per device; returns nil if the device rejects bytesNoCopy.
+    func metalBuffer(for device: MTLDevice) -> MTLBuffer? {
+        metalBufferLock.lock()
+        if let cached = cachedMetalBuffer, cached.registryID == device.registryID {
+            metalBufferLock.unlock()
+            return cached.buffer
+        }
+        metalBufferLock.unlock()
+        guard let buffer = device.makeBuffer(
+            bytesNoCopy: UnsafeMutableRawPointer(mutating: mappedPtr),
+            length: mappedPageAlignedLength,
+            options: .storageModeShared,
+            deallocator: nil
+        ) else { return nil }
+        metalBufferLock.lock()
+        cachedMetalBuffer = (device.registryID, buffer)
+        metalBufferLock.unlock()
+        return buffer
+    }
+
     func beginPageCachePrefetch() {
-        let ptr = UnsafeMutableRawPointer(mutating: mappedPtr)
+        let ptr = mappedPtr
         let len = mappedLength
-        prefetchGroup.enter()
+        let pageSize = Int(getpagesize())
+        let chunkSize = 4 * 1024 * 1024
+        var missingOffsets: [Int] = []
+        var offset = 0
+        var flag: CChar = 0
+        while offset < len {
+            if mincore(ptr.advanced(by: offset), pageSize, &flag) != 0 || (flag & 1) == 0 {
+                missingOffsets.append(offset)
+            }
+            offset += chunkSize
+        }
+        guard !missingOffsets.isEmpty else { return }
+        let path = url.path
+        let group = prefetchGroup
+        group.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            defer { self.prefetchGroup.leave() }
-            _ = madvise(ptr, len, MADV_WILLNEED)
+            defer { group.leave() }
+            let fd = open(path, O_RDONLY)
+            guard fd >= 0 else { return }
+            defer { close(fd) }
+            let buf = UnsafeMutableRawPointer.allocate(byteCount: chunkSize, alignment: 64)
+            defer { buf.deallocate() }
+            for chunkOffset in missingOffsets {
+                let toRead = min(chunkSize, len - chunkOffset)
+                _ = pread(fd, buf, toRead, off_t(chunkOffset))
+            }
         }
     }
 

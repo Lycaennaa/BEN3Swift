@@ -1,89 +1,211 @@
+import CryptoKit
 import Foundation
 import Metal
 
 /// Compiled Metal compute pipeline states for all non-GEMM / non-MPSCNN operations
-/// across DINOv3Encoder and DPTDecoder (both FP16 and FP32).
+/// across DINOv3Encoder and DPTDecoder. Only the pipelines for the active
+/// precision are compiled; the rest stay nil and are never dispatched.
 final class MetalKernels {
-    let patchPackRGBA8F16: MTLComputePipelineState
-    let patchPackRGBA8F32: MTLComputePipelineState
-    let quantizeFeaturesChI8: MTLComputePipelineState
-    let layerNormF16: MTLComputePipelineState
-    let layerNormF32: MTLComputePipelineState
-    let biasRoPEF16: MTLComputePipelineState
-    let biasRoPEF32: MTLComputePipelineState
-    let addBiasF16: MTLComputePipelineState
-    let addBiasF32: MTLComputePipelineState
-    let flashAttnF16: MTLComputePipelineState
-    let flashAttnF32: MTLComputePipelineState
-    let biasGeluF16: MTLComputePipelineState
-    let biasGeluF32: MTLComputePipelineState
-    let biasLayerScaleResidualF16: MTLComputePipelineState
-    let biasLayerScaleResidualF32: MTLComputePipelineState
+    let isFP16Activation: Bool
 
-    let tokensToTexF16: MTLComputePipelineState
-    let tokensToTexF32: MTLComputePipelineState
-    let tokensI8ToTexF16: MTLComputePipelineState
-    let texReluF16: MTLComputePipelineState
-    let texReluF32: MTLComputePipelineState
-    let texAddF16: MTLComputePipelineState
-    let texAddF32: MTLComputePipelineState
-    let texBilinear2xF16: MTLComputePipelineState
-    let texBilinear2xF32: MTLComputePipelineState
-    let texPixelShuffleBiasF16: MTLComputePipelineState
-    let texPixelShuffleBiasF32: MTLComputePipelineState
-    let texCopyRowsF16: MTLComputePipelineState
-    let texCopyRowsF32: MTLComputePipelineState
-    let texMaskedChannelSumF16: MTLComputePipelineState
-    let texMaskedChannelSumF32: MTLComputePipelineState
-    let texHead1x1SigmoidU8F16: MTLComputePipelineState
-    let texHead1x1SigmoidU8F32: MTLComputePipelineState
-    let texIm2ColF32: MTLComputePipelineState
-    let nchwBiasReluToTexF32: MTLComputePipelineState
+    let patchPackRGBA8F16: MTLComputePipelineState?
+    let patchPackRGBA8F32: MTLComputePipelineState?
+    let quantizeFeaturesChI8: MTLComputePipelineState?
+    let layerNormF16: MTLComputePipelineState?
+    let layerNormF32: MTLComputePipelineState?
+    let biasRoPEF16: MTLComputePipelineState?
+    let biasRoPEF32: MTLComputePipelineState?
+    let addBiasF16: MTLComputePipelineState?
+    let addBiasF32: MTLComputePipelineState?
+    let flashAttnF16: MTLComputePipelineState?
+    let flashAttnF32: MTLComputePipelineState?
+    let biasGeluF16: MTLComputePipelineState?
+    let biasGeluF32: MTLComputePipelineState?
+    let biasLayerScaleResidualF16: MTLComputePipelineState?
+    let biasLayerScaleResidualF32: MTLComputePipelineState?
 
-    init(device: MTLDevice) throws {
+    let tokensToTexF16: MTLComputePipelineState?
+    let tokensToTexF32: MTLComputePipelineState?
+    let tokensI8ToTexF16: MTLComputePipelineState?
+    let texReluF16: MTLComputePipelineState?
+    let texReluF32: MTLComputePipelineState?
+    let texAddF16: MTLComputePipelineState?
+    let texAddF32: MTLComputePipelineState?
+    let texBilinear2xF16: MTLComputePipelineState?
+    let texBilinear2xF32: MTLComputePipelineState?
+    let texPixelShuffleBiasF16: MTLComputePipelineState?
+    let texPixelShuffleBiasF32: MTLComputePipelineState?
+    let texCopyRowsF16: MTLComputePipelineState?
+    let texCopyRowsF32: MTLComputePipelineState?
+    let texMaskedChannelSumF16: MTLComputePipelineState?
+    let texMaskedChannelSumF32: MTLComputePipelineState?
+    let texHead1x1SigmoidU8F16: MTLComputePipelineState?
+    let texHead1x1SigmoidU8F32: MTLComputePipelineState?
+    let texIm2ColF32: MTLComputePipelineState?
+    let nchwBiasReluToTexF32: MTLComputePipelineState?
+    let dequantizeGroup64I8F16: MTLComputePipelineState?
+    let texRCUSkipBilinearReluF16: MTLComputePipelineState?
+    let texRCUSkipBilinearReluF32: MTLComputePipelineState?
+
+    init(device: MTLDevice, precision: MetalRuntime.ComputePrecision) throws {
+        isFP16Activation = precision.isFP16Activation
+        let useFP16 = precision.isFP16Activation
         let library = try device.makeLibrary(source: Self.mslSource, options: nil)
-        func makePSO(_ name: String) throws -> MTLComputePipelineState {
+        let needed: [String] = useFP16 ? [
+            "patch_pack_rgba8_f16", "quantize_features_ch_i8", "layer_norm_f16",
+            "bias_rope_inplace_f16", "add_bias_inplace_f16", "flash_attn_f16",
+            "bias_gelu_inplace_f16", "bias_ls_residual_inplace_f16",
+            "tokens_to_tex_f16", "tokens_i8_to_tex_f16",
+            "tex_relu_f16", "tex_add_f16", "tex_bilinear_2x_f16",
+            "tex_pixel_shuffle_bias_f16", "tex_copy_rows_f16",
+            "tex_masked_channel_sum_f16", "tex_head1x1_sigmoid_u8_f16",
+            "tex_rcu_skip_bilinear_relu_f16", "dequantize_group64_i8_f16",
+        ] : [
+            "patch_pack_rgba8_f32", "layer_norm_f32", "bias_rope_inplace_f32",
+            "add_bias_inplace_f32", "flash_attn_f32", "bias_gelu_inplace_f32",
+            "bias_ls_residual_inplace_f32", "tokens_to_tex_f32",
+            "tex_relu_f32", "tex_add_f32", "tex_bilinear_2x_f32",
+            "tex_pixel_shuffle_bias_f32", "tex_copy_rows_f32",
+            "tex_masked_channel_sum_f32", "tex_head1x1_sigmoid_u8_f32",
+            "tex_im2col_f32", "nchw_bias_relu_to_tex_f32",
+            "tex_rcu_skip_bilinear_relu_f32",
+        ]
+        let archive = Self.loadBinaryArchive(device: device, precision: precision)
+        var byName: [String: MTLComputePipelineState] = [:]
+        let byNameLock = NSLock()
+        var firstError: Error?
+        let errorLock = NSLock()
+        DispatchQueue.concurrentPerform(iterations: needed.count) { index in
+            let name = needed[index]
             guard let fn = library.makeFunction(name: name) else {
-                throw MetalRuntime.RuntimeError.gpuExecutionFailed("Missing Metal kernel function \(name).")
+                errorLock.lock()
+                if firstError == nil {
+                    firstError = MetalRuntime.RuntimeError.gpuExecutionFailed("Missing Metal kernel function \(name).")
+                }
+                errorLock.unlock()
+                return
             }
-            return try device.makeComputePipelineState(function: fn)
+            let descriptor = MTLComputePipelineDescriptor()
+            descriptor.computeFunction = fn
+            if let archive { descriptor.binaryArchives = [archive] }
+            do {
+                let (pso, _) = try device.makeComputePipelineState(descriptor: descriptor, options: [])
+                byNameLock.lock()
+                byName[name] = pso
+                byNameLock.unlock()
+            } catch {
+                errorLock.lock()
+                if firstError == nil { firstError = error }
+                errorLock.unlock()
+            }
         }
+        if let firstError { throw firstError }
+        if archive == nil {
+            Self.saveBinaryArchive(device: device, library: library, names: needed, precision: precision)
+        }
+        patchPackRGBA8F16 = byName["patch_pack_rgba8_f16"]
+        patchPackRGBA8F32 = byName["patch_pack_rgba8_f32"]
+        quantizeFeaturesChI8 = byName["quantize_features_ch_i8"]
+        layerNormF16 = byName["layer_norm_f16"]
+        layerNormF32 = byName["layer_norm_f32"]
+        biasRoPEF16 = byName["bias_rope_inplace_f16"]
+        biasRoPEF32 = byName["bias_rope_inplace_f32"]
+        addBiasF16 = byName["add_bias_inplace_f16"]
+        addBiasF32 = byName["add_bias_inplace_f32"]
+        flashAttnF16 = byName["flash_attn_f16"]
+        flashAttnF32 = byName["flash_attn_f32"]
+        biasGeluF16 = byName["bias_gelu_inplace_f16"]
+        biasGeluF32 = byName["bias_gelu_inplace_f32"]
+        biasLayerScaleResidualF16 = byName["bias_ls_residual_inplace_f16"]
+        biasLayerScaleResidualF32 = byName["bias_ls_residual_inplace_f32"]
+        tokensToTexF16 = byName["tokens_to_tex_f16"]
+        tokensToTexF32 = byName["tokens_to_tex_f32"]
+        tokensI8ToTexF16 = byName["tokens_i8_to_tex_f16"]
+        texReluF16 = byName["tex_relu_f16"]
+        texReluF32 = byName["tex_relu_f32"]
+        texAddF16 = byName["tex_add_f16"]
+        texAddF32 = byName["tex_add_f32"]
+        texBilinear2xF16 = byName["tex_bilinear_2x_f16"]
+        texBilinear2xF32 = byName["tex_bilinear_2x_f32"]
+        texPixelShuffleBiasF16 = byName["tex_pixel_shuffle_bias_f16"]
+        texPixelShuffleBiasF32 = byName["tex_pixel_shuffle_bias_f32"]
+        texCopyRowsF16 = byName["tex_copy_rows_f16"]
+        texCopyRowsF32 = byName["tex_copy_rows_f32"]
+        texMaskedChannelSumF16 = byName["tex_masked_channel_sum_f16"]
+        texMaskedChannelSumF32 = byName["tex_masked_channel_sum_f32"]
+        texHead1x1SigmoidU8F16 = byName["tex_head1x1_sigmoid_u8_f16"]
+        texHead1x1SigmoidU8F32 = byName["tex_head1x1_sigmoid_u8_f32"]
+        texIm2ColF32 = byName["tex_im2col_f32"]
+        nchwBiasReluToTexF32 = byName["nchw_bias_relu_to_tex_f32"]
+        dequantizeGroup64I8F16 = byName["dequantize_group64_i8_f16"]
+        texRCUSkipBilinearReluF16 = byName["tex_rcu_skip_bilinear_relu_f16"]
+        texRCUSkipBilinearReluF32 = byName["tex_rcu_skip_bilinear_relu_f32"]
+    }
 
-        patchPackRGBA8F16 = try makePSO("patch_pack_rgba8_f16")
-        patchPackRGBA8F32 = try makePSO("patch_pack_rgba8_f32")
-        quantizeFeaturesChI8 = try makePSO("quantize_features_ch_i8")
-        layerNormF16 = try makePSO("layer_norm_f16")
-        layerNormF32 = try makePSO("layer_norm_f32")
-        biasRoPEF16 = try makePSO("bias_rope_inplace_f16")
-        biasRoPEF32 = try makePSO("bias_rope_inplace_f32")
-        addBiasF16 = try makePSO("add_bias_inplace_f16")
-        addBiasF32 = try makePSO("add_bias_inplace_f32")
-        flashAttnF16 = try makePSO("flash_attn_f16")
-        flashAttnF32 = try makePSO("flash_attn_f32")
-        biasGeluF16 = try makePSO("bias_gelu_inplace_f16")
-        biasGeluF32 = try makePSO("bias_gelu_inplace_f32")
-        biasLayerScaleResidualF16 = try makePSO("bias_ls_residual_inplace_f16")
-        biasLayerScaleResidualF32 = try makePSO("bias_ls_residual_inplace_f32")
+    private func require(_ pso: MTLComputePipelineState?, _ name: String) -> MTLComputePipelineState {
+        guard let pso else { fatalError("Metal kernel \(name) was not compiled for this precision") }
+        return pso
+    }
 
-        tokensToTexF16 = try makePSO("tokens_to_tex_f16")
-        tokensToTexF32 = try makePSO("tokens_to_tex_f32")
-        tokensI8ToTexF16 = try makePSO("tokens_i8_to_tex_f16")
-        texReluF16 = try makePSO("tex_relu_f16")
-        texReluF32 = try makePSO("tex_relu_f32")
-        texAddF16 = try makePSO("tex_add_f16")
-        texAddF32 = try makePSO("tex_add_f32")
-        texBilinear2xF16 = try makePSO("tex_bilinear_2x_f16")
-        texBilinear2xF32 = try makePSO("tex_bilinear_2x_f32")
-        texPixelShuffleBiasF16 = try makePSO("tex_pixel_shuffle_bias_f16")
-        texPixelShuffleBiasF32 = try makePSO("tex_pixel_shuffle_bias_f32")
-        texCopyRowsF16 = try makePSO("tex_copy_rows_f16")
-        texCopyRowsF32 = try makePSO("tex_copy_rows_f32")
-        texMaskedChannelSumF16 = try makePSO("tex_masked_channel_sum_f16")
-        texMaskedChannelSumF32 = try makePSO("tex_masked_channel_sum_f32")
-        texHead1x1SigmoidU8F16 = try makePSO("tex_head1x1_sigmoid_u8_f16")
-        texHead1x1SigmoidU8F32 = try makePSO("tex_head1x1_sigmoid_u8_f32")
-        texIm2ColF32 = try makePSO("tex_im2col_f32")
-        nchwBiasReluToTexF32 = try makePSO("nchw_bias_relu_to_tex_f32")
+    var patchPackRGBA8: MTLComputePipelineState { require(isFP16Activation ? patchPackRGBA8F16 : patchPackRGBA8F32, "patch_pack_rgba8") }
+    var quantizeFeaturesChI8PSO: MTLComputePipelineState { require(quantizeFeaturesChI8, "quantize_features_ch_i8") }
+    var layerNorm: MTLComputePipelineState { require(isFP16Activation ? layerNormF16 : layerNormF32, "layer_norm") }
+    var biasRoPE: MTLComputePipelineState { require(isFP16Activation ? biasRoPEF16 : biasRoPEF32, "bias_rope_inplace") }
+    var addBias: MTLComputePipelineState { require(isFP16Activation ? addBiasF16 : addBiasF32, "add_bias_inplace") }
+    var flashAttn: MTLComputePipelineState { require(isFP16Activation ? flashAttnF16 : flashAttnF32, "flash_attn") }
+    var biasGelu: MTLComputePipelineState { require(isFP16Activation ? biasGeluF16 : biasGeluF32, "bias_gelu_inplace") }
+    var biasLayerScaleResidual: MTLComputePipelineState { require(isFP16Activation ? biasLayerScaleResidualF16 : biasLayerScaleResidualF32, "bias_ls_residual_inplace") }
+    var tokensToTex: MTLComputePipelineState { require(isFP16Activation ? tokensToTexF16 : tokensToTexF32, "tokens_to_tex") }
+    var tokensI8ToTex: MTLComputePipelineState { require(tokensI8ToTexF16, "tokens_i8_to_tex") }
+    var texRelu: MTLComputePipelineState { require(isFP16Activation ? texReluF16 : texReluF32, "tex_relu") }
+    var texAdd: MTLComputePipelineState { require(isFP16Activation ? texAddF16 : texAddF32, "tex_add") }
+    var texBilinear2x: MTLComputePipelineState { require(isFP16Activation ? texBilinear2xF16 : texBilinear2xF32, "tex_bilinear_2x") }
+    var texPixelShuffleBias: MTLComputePipelineState { require(isFP16Activation ? texPixelShuffleBiasF16 : texPixelShuffleBiasF32, "tex_pixel_shuffle_bias") }
+    var texCopyRows: MTLComputePipelineState { require(isFP16Activation ? texCopyRowsF16 : texCopyRowsF32, "tex_copy_rows") }
+    var texMaskedChannelSum: MTLComputePipelineState { require(isFP16Activation ? texMaskedChannelSumF16 : texMaskedChannelSumF32, "tex_masked_channel_sum") }
+    var texHead1x1SigmoidU8: MTLComputePipelineState { require(isFP16Activation ? texHead1x1SigmoidU8F16 : texHead1x1SigmoidU8F32, "tex_head1x1_sigmoid_u8") }
+    var texIm2Col: MTLComputePipelineState { require(texIm2ColF32, "tex_im2col_f32") }
+    var nchwBiasReluToTex: MTLComputePipelineState { require(nchwBiasReluToTexF32, "nchw_bias_relu_to_tex_f32") }
+    var dequantizeGroup64I8: MTLComputePipelineState { require(dequantizeGroup64I8F16, "dequantize_group64_i8_f16") }
+    var texRCUSkipBilinearRelu: MTLComputePipelineState { require(isFP16Activation ? texRCUSkipBilinearReluF16 : texRCUSkipBilinearReluF32, "tex_rcu_skip_bilinear_relu") }
+
+    // MARK: - Disk Binary Archive Cache (best-effort; failures fall back to JIT)
+
+    private static func binaryArchiveURL(device: MTLDevice, precision: MetalRuntime.ComputePrecision) -> URL? {
+        guard let caches = try? FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true) else {
+            return nil
+        }
+        let dir = caches.appendingPathComponent("BEN3Native", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        let deviceKey = device.name.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }.map { String($0) }.joined(separator: "-")
+        let hash = SHA256.hash(data: Data(Self.mslSource.utf8)).map { String(format: "%02x", $0) }.joined()
+        return dir.appendingPathComponent("\(deviceKey)-\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)-\(precision.rawValue)-\(hash).metallib")
+    }
+
+    private static func loadBinaryArchive(device: MTLDevice, precision: MetalRuntime.ComputePrecision) -> MTLBinaryArchive? {
+        guard let url = binaryArchiveURL(device: device, precision: precision),
+              FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let descriptor = MTLBinaryArchiveDescriptor()
+        descriptor.url = url
+        return try? device.makeBinaryArchive(descriptor: descriptor)
+    }
+
+    private static func saveBinaryArchive(device: MTLDevice, library: MTLLibrary, names: [String], precision: MetalRuntime.ComputePrecision) {
+        guard let url = binaryArchiveURL(device: device, precision: precision),
+              !FileManager.default.fileExists(atPath: url.path) else { return }
+        let descriptor = MTLBinaryArchiveDescriptor()
+        guard let archive = try? device.makeBinaryArchive(descriptor: descriptor) else { return }
+        for name in names {
+            guard let fn = library.makeFunction(name: name) else { continue }
+            let pipelineDescriptor = MTLComputePipelineDescriptor()
+            pipelineDescriptor.computeFunction = fn
+            _ = try? archive.addComputePipelineFunctions(descriptor: pipelineDescriptor)
+        }
+        let tmp = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).tmp-\(ProcessInfo.processInfo.processIdentifier)")
+        guard (try? archive.serialize(to: tmp)) != nil,
+              FileManager.default.fileExists(atPath: tmp.path) else { return }
+        try? FileManager.default.moveItem(at: tmp, to: url)
     }
 
     /// Pure Swift mirror of the Abramowitz-Stegun 7.1.26 erf approximation used in `bias_gelu_inplace`
@@ -119,6 +241,8 @@ final class MetalKernels {
     }
 
     // 1. Pack RGBA8 image [imgSize, imgSize, 4] directly into normalized patch rows [grid*grid, 768].
+    // Vectorized: one thread per (x, y) pixel reads uchar4 once and writes
+    // the R, G, B planes at cols c*256 + dy*16 + dx. Grid: (imgSize, imgSize) in pixel space.
     template<typename T>
     kernel void patch_pack_rgba8_impl(
         device const uchar* srcRGBA [[buffer(0)]],
@@ -129,54 +253,93 @@ final class MetalKernels {
         constant float3& invStd [[buffer(5)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
-        uint col = gid.x;   // 0..<768
-        uint patch = gid.y; // 0..<4096
-        if (col >= 768 || patch >= gridSize * gridSize) return;
-        uint c = col >> 8;
-        uint rem = col & 255;
-        uint dy = rem >> 4;
-        uint dx = rem & 15;
-        uint py = patch / gridSize;
-        uint px = patch % gridSize;
-        uint y = (py << 4) + dy;
-        uint x = (px << 4) + dx;
-        uchar raw = srcRGBA[(y * imgSize + x) * 4 + c];
-        float norm = (float(raw) * (1.0f / 255.0f) - mean[c]) * invStd[c];
-        dst[patch * 768 + col] = T(norm);
+        uint patchW = imgSize >> 4; // gridSize, == 64
+        if (gid.x >= imgSize || gid.y >= imgSize) return;
+        uint px = gid.x >> 4;
+        uint py = gid.y >> 4;
+        uint dx = gid.x & 15;
+        uint dy = gid.y & 15;
+        uint patch = py * patchW + px;
+        uchar4 raw4 = *(device const uchar4*)(srcRGBA + (gid.y * imgSize + gid.x) * 4);
+        uint colBase = dy * 16 + dx;
+        float scale = 1.0f / 255.0f;
+        dst[patch * 768 + colBase]               = T((float(raw4.x) * scale - mean.x) * invStd.x);
+        dst[patch * 768 + 256 + colBase]         = T((float(raw4.y) * scale - mean.y) * invStd.y);
+        dst[patch * 768 + 512 + colBase]         = T((float(raw4.z) * scale - mean.z) * invStd.z);
     }
     template [[host_name("patch_pack_rgba8_f16")]] kernel void patch_pack_rgba8_impl<half>(device const uchar*, device half*, constant uint&, constant uint&, constant float3&, constant float3&, uint2);
     template [[host_name("patch_pack_rgba8_f32")]] kernel void patch_pack_rgba8_impl<float>(device const uchar*, device float*, constant uint&, constant uint&, constant float3&, constant float3&, uint2);
 
     // 1b. Per-channel symmetric INT8 quantization of FP16 encoder features [4096, 768] -> 3 MiB int8 + 3 KB float scales.
-    // Grid: (768, 1, 1), TG: (256, 1, 1) -> 16 tokens per thread.
+    // Coalesced: Grid: (768/32, 1, 1) = 24 threadgroups; TG (32, 8, 1) = 256 threads.
+    // ch = tgid.x*32 + tid.x (contiguous 32 channels across simd lanes), y = tid.y splits
+    // tokenCount with stride 8. sharedMax[8][32] reduces localMax across the 8 rows.
     kernel void quantize_features_ch_i8(
         device const half* src [[buffer(0)]],
         device char* dst [[buffer(1)]],
         device float* scales [[buffer(2)]],
         constant uint& tokenCount [[buffer(3)]],
-        uint ch [[threadgroup_position_in_grid]],
-        uint tid [[thread_index_in_threadgroup]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint2 tid [[thread_position_in_threadgroup]],
         uint simdLane [[thread_index_in_simdgroup]],
         uint simdGroup [[simdgroup_index_in_threadgroup]]
     ) {
+        uint ch = tgid.x * 32 + tid.x;
         if (ch >= 768) return;
+        threadgroup float sharedMax[8][32];
         float localMax = 0.0f;
-        for (uint t = tid; t < tokenCount; t += 256) {
+        for (uint t = tid.y; t < tokenCount; t += 8) {
             localMax = max(localMax, fabs(float(src[t * 768 + ch])));
         }
-        float warpMax = simd_max(localMax);
-        threadgroup float warpBuf[8];
-        if (simdLane == 0) warpBuf[simdGroup] = warpMax;
+        sharedMax[tid.y][tid.x] = localMax;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float totalMax = (simdLane < 8) ? warpBuf[simdLane] : 0.0f;
-        float maxAbs = simd_max(totalMax);
-        float scale = (maxAbs > 0.0f) ? (maxAbs * (1.0f / 127.0f)) : 1.0f;
+        // One thread per channel folds the 8 row maxima.
+        threadgroup float chanMax[32];
+        if (tid.y == 0 && tid.x < 32) {
+            float m = 0.0f;
+            for (uint r = 0; r < 8; r++) m = max(m, sharedMax[r][tid.x]);
+            chanMax[tid.x] = m;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float maxAbs = chanMax[tid.x];
         float invScale = (maxAbs > 0.0f) ? (127.0f / maxAbs) : 0.0f;
-        if (tid == 0) scales[ch] = scale;
-        for (uint t = tid; t < tokenCount; t += 256) {
+        if (tid.x == 0 && tid.y == 0) {
+            for (uint c = 0; c < 32; c++) {
+                float m = chanMax[c];
+                scales[tgid.x * 32 + c] = (m > 0.0f) ? (m * (1.0f / 127.0f)) : 1.0f;
+            }
+        }
+        for (uint t = tid.y; t < tokenCount; t += 8) {
             float q = clamp(rint(float(src[t * 768 + ch]) * invScale), -127.0f, 127.0f);
             dst[t * 768 + ch] = char(q);
         }
+    }
+
+    // 1d. GPU dequantize of group-64 INT8 weights [outer, inner] + FP32 scales
+    // [outer, ceil(inner/64)] directly into an FP16 buffer. One thread per
+    // 4-element vector inside a 64-element group; grid covers ceil(inner/4)
+    // vectors per row, TG (256, 1, 1).
+    kernel void dequantize_group64_i8_f16(
+        device const char* src [[buffer(0)]],
+        device const float* scales [[buffer(1)]],
+        device half* dst [[buffer(2)]],
+        constant uint& outer [[buffer(3)]],
+        constant uint& inner [[buffer(4)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        uint o = gid.y;
+        uint col = gid.x << 2;
+        if (o >= outer || col >= inner) return;
+        uint group = col >> 6;
+        float scale = scales[o * ((inner + 63) / 64) + group];
+        char4 q = *(device const char4*)(src + o * inner + col);
+        half4 v = half4(
+            half(float(q.x) * scale),
+            half(float(q.y) * scale),
+            half(float(q.z) * scale),
+            half(float(q.w) * scale)
+        );
+        *(device half4*)(dst + o * inner + col) = v;
     }
 
     // 1c. Dequantize per-channel INT8 encoder tokens [height * 64, 768] directly into texture2d_array<half>.
@@ -200,8 +363,9 @@ final class MetalKernels {
     }
 
     // 2. LayerNorm over hidden=768 with FP32 mean/variance accumulation (eps = 1e-5).
-    // Grid: (rows, 1, 1), TG: (256, 1, 1) -> 3 elements per thread.
-    template<typename T>
+    // Vectorized: TG (192, 1, 1) = 6 simdgroups, each thread owns 4 contiguous
+    // elements (tid*4 ..< tid*4+4). 192*4 = 768.
+    template<typename T, typename T4>
     kernel void layer_norm_impl(
         device const T* src [[buffer(0)]],
         device T* dst [[buffer(1)]],
@@ -216,34 +380,28 @@ final class MetalKernels {
         if (row >= rows) return;
         device const T* inRow = src + row * 768;
         device T* outRow = dst + row * 768;
-
-        float v0 = float(inRow[tid]);
-        float v1 = float(inRow[tid + 256]);
-        float v2 = float(inRow[tid + 512]);
-        float sum = simd_sum(v0 + v1 + v2);
-
-        threadgroup float warpBuf[8];
+        uint base = tid << 2;
+        T4 v = *(device const T4*)(inRow + base);
+        float4 fv = float4(v);
+        float sum = simd_sum(dot(fv, float4(1.0f)));
+        threadgroup float warpBuf[6];
         if (simdLane == 0) warpBuf[simdGroup] = sum;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float totalSum = (simdLane < 8) ? warpBuf[simdLane] : 0.0f;
+        float totalSum = (simdLane < 6) ? warpBuf[simdLane] : 0.0f;
         float mean = simd_sum(totalSum) * (1.0f / 768.0f);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        float d0 = v0 - mean;
-        float d1 = v1 - mean;
-        float d2 = v2 - mean;
-        float sq = simd_sum(d0 * d0 + d1 * d1 + d2 * d2);
+        float4 d = fv - float4(mean);
+        float sq = simd_sum(dot(d, d));
         if (simdLane == 0) warpBuf[simdGroup] = sq;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float totalSq = (simdLane < 8) ? warpBuf[simdLane] : 0.0f;
+        float totalSq = (simdLane < 6) ? warpBuf[simdLane] : 0.0f;
         float invStd = rsqrt(simd_sum(totalSq) * (1.0f / 768.0f) + 1e-5f);
-
-        outRow[tid]       = T(d0 * invStd * gamma[tid]       + beta[tid]);
-        outRow[tid + 256] = T(d1 * invStd * gamma[tid + 256] + beta[tid + 256]);
-        outRow[tid + 512] = T(d2 * invStd * gamma[tid + 512] + beta[tid + 512]);
+        float4 g = float4(gamma[base], gamma[base + 1], gamma[base + 2], gamma[base + 3]);
+        float4 b = float4(beta[base], beta[base + 1], beta[base + 2], beta[base + 3]);
+        *(device T4*)(outRow + base) = T4(d * float4(invStd) * g + b);
     }
-    template [[host_name("layer_norm_f16")]] kernel void layer_norm_impl<half>(device const half*, device half*, device const float*, device const float*, constant uint&, uint, uint, uint, uint);
-    template [[host_name("layer_norm_f32")]] kernel void layer_norm_impl<float>(device const float*, device float*, device const float*, device const float*, constant uint&, uint, uint, uint, uint);
+    template [[host_name("layer_norm_f16")]] kernel void layer_norm_impl<half, half4>(device const half*, device half*, device const float*, device const float*, constant uint&, uint, uint, uint, uint);
+    template [[host_name("layer_norm_f32")]] kernel void layer_norm_impl<float, float4>(device const float*, device float*, device const float*, device const float*, constant uint&, uint, uint, uint, uint);
 
     // 3. In-place optional bias + exact DINOv3 half-RoPE on [rows, 768] starting at tokenOffset.
     // Grid: (384, rows, 1) -> each thread handles one (head, pairDim) = 12 * 32 = 384 pairs per row.
@@ -277,8 +435,9 @@ final class MetalKernels {
     template [[host_name("bias_rope_inplace_f16")]] kernel void bias_rope_inplace_impl<half>(device half*, device const float*, device const float*, device const float*, constant uint&, constant uint&, constant uint&, uint2);
     template [[host_name("bias_rope_inplace_f32")]] kernel void bias_rope_inplace_impl<float>(device float*, device const float*, device const float*, device const float*, constant uint&, constant uint&, constant uint&, uint2);
 
-    // 4. In-place row bias addition [rows, cols] += bias[cols].
-    template<typename T>
+    // 4. In-place row bias addition [rows, cols] += bias[cols]. Vectorized:
+    // grid.x is in 4-column units; one thread handles 4 contiguous columns.
+    template<typename T, typename T4>
     kernel void add_bias_inplace_impl(
         device T* data [[buffer(0)]],
         device const float* bias [[buffer(1)]],
@@ -286,15 +445,20 @@ final class MetalKernels {
         constant uint& cols [[buffer(3)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
-        if (gid.x >= cols || gid.y >= rows) return;
-        uint idx = gid.y * cols + gid.x;
-        data[idx] = T(float(data[idx]) + bias[gid.x]);
+        uint c0 = gid.x << 2;
+        if (c0 >= cols || gid.y >= rows) return;
+        uint idx = gid.y * cols + c0;
+        float4 b = float4(bias[c0], bias[c0 + 1], bias[c0 + 2], bias[c0 + 3]);
+        *(device T4*)(data + idx) = T4(float4(*(device const T4*)(data + idx)) + b);
     }
-    template [[host_name("add_bias_inplace_f16")]] kernel void add_bias_inplace_impl<half>(device half*, device const float*, constant uint&, constant uint&, uint2);
-    template [[host_name("add_bias_inplace_f32")]] kernel void add_bias_inplace_impl<float>(device float*, device const float*, constant uint&, constant uint&, uint2);
+    template [[host_name("add_bias_inplace_f16")]] kernel void add_bias_inplace_impl<half, half4>(device half*, device const float*, constant uint&, constant uint&, uint2);
+    template [[host_name("add_bias_inplace_f32")]] kernel void add_bias_inplace_impl<float, float4>(device float*, device const float*, constant uint&, constant uint&, uint2);
 
-    // 5. FlashAttention-2 (FP16: Q_TILE=64, KV_TILE=32, 12 KB TG memory, base-2 exp2 online softmax).
-    // Supports chunked Q [qLen, 768], full K/V [kvLen, 768], writes O [qLen, 768].
+    // 5. FlashAttention-2 (FP16: Q_TILE=32, KV_TILE=64, 128 threads, 4 simdgroups,
+    //    16 KB threadgroup memory, base-2 exp2 online softmax).
+    //    Each simdgroup owns 8 disjoint Q rows: scores in sWork[sgRowStart..+8],
+    //    rescale is 1-phase with simdgroup_barrier only (no 2-phase split).
+    //    Supports chunked Q [qLen, 768], full K/V [kvLen, 768], writes O [qLen, 768].
     kernel void flash_attn_f16(
         device const half* Q [[buffer(0)]],
         device const half* K [[buffer(1)]],
@@ -310,8 +474,8 @@ final class MetalKernels {
     ) {
         constexpr uint HEAD_DIM = 64;
         constexpr uint STRIDE = 768;
-        constexpr uint Q_TILE = 64;
-        constexpr uint KV_TILE = 32;
+        constexpr uint Q_TILE = 32;
+        constexpr uint KV_TILE = 64;
 
         uint qBlockStart = tgid.x * Q_TILE;
         uint headCol = tgid.y * HEAD_DIM;
@@ -321,13 +485,13 @@ final class MetalKernels {
         device const half* V_h = V + headCol;
         device half* O_h = O + headCol;
 
-        threadgroup half sKV[KV_TILE * HEAD_DIM];        // 4 KB
-        threadgroup float sWork[Q_TILE * KV_TILE];       // 8 KB (also holds sQ=8KB, sP=4KB, 2-phase sRescale=8KB)
+        threadgroup half sKV[KV_TILE * HEAD_DIM];        // 8 KB
+        threadgroup float sWork[Q_TILE * KV_TILE];       // 8 KB (also holds sQ=4KB, sP=4KB)
         threadgroup half* sP = (threadgroup half*)sWork;
         threadgroup half* sQ = (threadgroup half*)sWork;
 
         uint sgRowStart = simdGroup * 8;
-        for (uint idx = tid; idx < (Q_TILE * HEAD_DIM) / 4; idx += 256) {
+        for (uint idx = tid; idx < (Q_TILE * HEAD_DIM) / 4; idx += 128) {
             uint elem = idx * 4;
             uint r = elem / HEAD_DIM;
             uint c = elem % HEAD_DIM;
@@ -358,7 +522,7 @@ final class MetalKernels {
             uint kvStart = tile * KV_TILE;
             uint kvValid = min(KV_TILE, kvLen - kvStart);
 
-            for (uint idx = tid; idx < (KV_TILE * HEAD_DIM) / 4; idx += 256) {
+            for (uint idx = tid; idx < (KV_TILE * HEAD_DIM) / 4; idx += 128) {
                 uint elem = idx * 4;
                 uint r = elem / HEAD_DIM;
                 uint c = elem % HEAD_DIM;
@@ -368,7 +532,7 @@ final class MetalKernels {
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            for (uint n = 0; n < 4; n++) {
+            for (uint n = 0; n < 8; n++) {
                 simdgroup_float8x8 sAcc = simdgroup_float8x8(0.0f);
                 for (uint k = 0; k < 8; k++) {
                     simdgroup_half8x8 kMat;
@@ -377,12 +541,12 @@ final class MetalKernels {
                 }
                 simdgroup_store(sAcc, sWork + sgRowStart * KV_TILE + n * 8, KV_TILE);
             }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
             threadgroup float* rowS = sWork + (sgRowStart + localRow) * KV_TILE;
-            float vals[8];
+            float vals[16];
             float tileMax = -INFINITY;
-            for (uint i = 0; i < 8; i++) {
+            for (uint i = 0; i < 16; i++) {
                 uint col = subLane + i * 4;
                 float v = (col < kvValid) ? (rowS[col] * scaleLog2) : -INFINITY;
                 vals[i] = v;
@@ -396,7 +560,7 @@ final class MetalKernels {
             bool needRescale = (tile > 0) && (newMax > rowMax);
 
             float tileSum = 0.0f;
-            for (uint i = 0; i < 8; i++) {
+            for (uint i = 0; i < 16; i++) {
                 uint col = subLane + i * 4;
                 float e = (col < kvValid) ? exp2(vals[i] - newMax) : 0.0f;
                 vals[i] = e;
@@ -408,47 +572,35 @@ final class MetalKernels {
             rowMax = newMax;
             rowSum = (tile == 0) ? tileSum : (rowSum * alpha + tileSum);
 
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            if (simdGroup < 4 && simd_any(needRescale)) {
-                uint baseRow = simdGroup * 8;
-                for (uint j = 0; j < 8; j++) {
-                    simdgroup_store(accO[j], sWork + baseRow * HEAD_DIM + j * 8, HEAD_DIM);
+            // Rescale via threadgroup memory in two phases (simdgroups 0-1,
+            // then 2-3), mirroring the proven 8-simdgroup kernel: each phase
+            // stores, threadgroup_barrier, rescales, threadgroup_barrier,
+            // reloads. Phase split keeps every barrier unconditional.
+            for (uint phase = 0; phase < 2; phase++) {
+                bool inPhase = ((simdGroup >> 1) == phase);
+                if (inPhase && simd_any(needRescale)) {
+                    for (uint j = 0; j < 8; j++) {
+                        simdgroup_store(accO[j], sWork + sgRowStart * HEAD_DIM + j * 8, HEAD_DIM);
+                    }
                 }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                if (needRescale) {
-                    threadgroup float* rowO = sWork + (baseRow + localRow) * HEAD_DIM;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (inPhase && needRescale) {
+                    threadgroup float* rowO = sWork + (sgRowStart + localRow) * HEAD_DIM;
                     for (uint c = subLane; c < HEAD_DIM; c += 4) rowO[c] *= alpha;
                 }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                for (uint j = 0; j < 8; j++) {
-                    simdgroup_load(accO[j], sWork + baseRow * HEAD_DIM + j * 8, HEAD_DIM);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (inPhase && simd_any(needRescale)) {
+                    for (uint j = 0; j < 8; j++) {
+                        simdgroup_load(accO[j], sWork + sgRowStart * HEAD_DIM + j * 8, HEAD_DIM);
+                    }
                 }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            if (simdGroup >= 4 && simd_any(needRescale)) {
-                uint baseRow = (simdGroup - 4) * 8;
-                for (uint j = 0; j < 8; j++) {
-                    simdgroup_store(accO[j], sWork + baseRow * HEAD_DIM + j * 8, HEAD_DIM);
-                }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                if (needRescale) {
-                    threadgroup float* rowO = sWork + (baseRow + localRow) * HEAD_DIM;
-                    for (uint c = subLane; c < HEAD_DIM; c += 4) rowO[c] *= alpha;
-                }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                for (uint j = 0; j < 8; j++) {
-                    simdgroup_load(accO[j], sWork + baseRow * HEAD_DIM + j * 8, HEAD_DIM);
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
 
             threadgroup half* rowP = sP + (sgRowStart + localRow) * KV_TILE;
-            for (uint i = 0; i < 8; i++) {
+            for (uint i = 0; i < 16; i++) {
                 rowP[subLane + i * 4] = half(vals[i]);
             }
-            for (uint idx = tid; idx < (KV_TILE * HEAD_DIM) / 4; idx += 256) {
+            for (uint idx = tid; idx < (KV_TILE * HEAD_DIM) / 4; idx += 128) {
                 uint elem = idx * 4;
                 uint r = elem / HEAD_DIM;
                 uint c = elem % HEAD_DIM;
@@ -458,7 +610,7 @@ final class MetalKernels {
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            for (uint k = 0; k < 4; k++) {
+            for (uint k = 0; k < 8; k++) {
                 simdgroup_half8x8 pMat;
                 simdgroup_load(pMat, sP + sgRowStart * KV_TILE + k * 8, KV_TILE);
                 for (uint j = 0; j < 8; j++) {
@@ -470,24 +622,18 @@ final class MetalKernels {
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        for (uint phase = 0; phase < 2; phase++) {
-            if ((simdGroup >> 2) == phase) {
-                uint baseRow = (simdGroup & 3) * 8;
-                for (uint j = 0; j < 8; j++) {
-                    simdgroup_store(accO[j], sWork + baseRow * HEAD_DIM + j * 8, HEAD_DIM);
-                }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                uint globalRow = qBlockStart + sgRowStart + localRow;
-                if (globalRow < qLen) {
-                    float invSum = 1.0f / rowSum;
-                    threadgroup float* rowO = sWork + (baseRow + localRow) * HEAD_DIM;
-                    device half* dstRow = O_h + globalRow * STRIDE;
-                    for (uint c = subLane; c < HEAD_DIM; c += 4) {
-                        dstRow[c] = half(rowO[c] * invSum);
-                    }
-                }
+        for (uint j = 0; j < 8; j++) {
+            simdgroup_store(accO[j], sWork + sgRowStart * HEAD_DIM + j * 8, HEAD_DIM);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint globalRow = qBlockStart + sgRowStart + localRow;
+        if (globalRow < qLen) {
+            float invSum = 1.0f / rowSum;
+            threadgroup float* rowO = sWork + (sgRowStart + localRow) * HEAD_DIM;
+            device half* dstRow = O_h + globalRow * STRIDE;
+            for (uint c = subLane; c < HEAD_DIM; c += 4) {
+                dstRow[c] = half(rowO[c] * invSum);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 
@@ -661,8 +807,8 @@ final class MetalKernels {
         }
     }
 
-    // 7. In-place bias + exact GELU on [rows, cols].
-    template<typename T>
+    // 7. In-place bias + exact GELU on [rows, cols]. Vectorized (4 cols/thread).
+    template<typename T, typename T4>
     kernel void bias_gelu_inplace_impl(
         device T* data [[buffer(0)]],
         device const float* bias [[buffer(1)]],
@@ -670,17 +816,23 @@ final class MetalKernels {
         constant uint& cols [[buffer(3)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
-        if (gid.x >= cols || gid.y >= rows) return;
-        uint idx = gid.y * cols + gid.x;
-        float x = float(data[idx]) + bias[gid.x];
-        float g = 0.5f * x * (1.0f + erf_approx(x * 0.7071067811865475f));
-        data[idx] = T(g);
+        uint c0 = gid.x << 2;
+        if (c0 >= cols || gid.y >= rows) return;
+        uint idx = gid.y * cols + c0;
+        float4 b = float4(bias[c0], bias[c0 + 1], bias[c0 + 2], bias[c0 + 3]);
+        float4 x = float4(*(device const T4*)(data + idx)) + b;
+        float4 g;
+        g.x = 0.5f * x.x * (1.0f + erf_approx(x.x * 0.7071067811865475f));
+        g.y = 0.5f * x.y * (1.0f + erf_approx(x.y * 0.7071067811865475f));
+        g.z = 0.5f * x.z * (1.0f + erf_approx(x.z * 0.7071067811865475f));
+        g.w = 0.5f * x.w * (1.0f + erf_approx(x.w * 0.7071067811865475f));
+        *(device T4*)(data + idx) = T4(g);
     }
-    template [[host_name("bias_gelu_inplace_f16")]] kernel void bias_gelu_inplace_impl<half>(device half*, device const float*, constant uint&, constant uint&, uint2);
-    template [[host_name("bias_gelu_inplace_f32")]] kernel void bias_gelu_inplace_impl<float>(device float*, device const float*, constant uint&, constant uint&, uint2);
+    template [[host_name("bias_gelu_inplace_f16")]] kernel void bias_gelu_inplace_impl<half, half4>(device half*, device const float*, constant uint&, constant uint&, uint2);
+    template [[host_name("bias_gelu_inplace_f32")]] kernel void bias_gelu_inplace_impl<float, float4>(device float*, device const float*, constant uint&, constant uint&, uint2);
 
-    // 8. In-place residual: dst[r, c] += (proj[r, c] + bias[c]) * lambda[c].
-    template<typename T>
+    // 8. In-place residual: dst[r, c] += (proj[r, c] + bias[c]) * lambda[c]. Vectorized (4 cols/thread).
+    template<typename T, typename T4>
     kernel void bias_ls_residual_inplace_impl(
         device T* dst [[buffer(0)]],
         device const T* proj [[buffer(1)]],
@@ -690,13 +842,17 @@ final class MetalKernels {
         constant uint& cols [[buffer(5)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
-        if (gid.x >= cols || gid.y >= rows) return;
-        uint idx = gid.y * cols + gid.x;
-        float updated = float(dst[idx]) + (float(proj[idx]) + bias[gid.x]) * lambda[gid.x];
-        dst[idx] = T(updated);
+        uint c0 = gid.x << 2;
+        if (c0 >= cols || gid.y >= rows) return;
+        uint idx = gid.y * cols + c0;
+        float4 d = float4(*(device const T4*)(dst + idx));
+        float4 p = float4(*(device const T4*)(proj + idx));
+        float4 b = float4(bias[c0], bias[c0 + 1], bias[c0 + 2], bias[c0 + 3]);
+        float4 l = float4(lambda[c0], lambda[c0 + 1], lambda[c0 + 2], lambda[c0 + 3]);
+        *(device T4*)(dst + idx) = T4(d + (p + b) * l);
     }
-    template [[host_name("bias_ls_residual_inplace_f16")]] kernel void bias_ls_residual_inplace_impl<half>(device half*, device const half*, device const float*, device const float*, constant uint&, constant uint&, uint2);
-    template [[host_name("bias_ls_residual_inplace_f32")]] kernel void bias_ls_residual_inplace_impl<float>(device float*, device const float*, device const float*, device const float*, constant uint&, constant uint&, uint2);
+    template [[host_name("bias_ls_residual_inplace_f16")]] kernel void bias_ls_residual_inplace_impl<half, half4>(device half*, device const half*, device const float*, device const float*, constant uint&, constant uint&, uint2);
+    template [[host_name("bias_ls_residual_inplace_f32")]] kernel void bias_ls_residual_inplace_impl<float, float4>(device float*, device const float*, device const float*, device const float*, constant uint&, constant uint&, uint2);
 
     // --- DPT Texture2DArray Kernels (4 channels per RGBA slice) ---
 
@@ -746,38 +902,81 @@ final class MetalKernels {
     template [[host_name("tex_add_f32")]] kernel void tex_add_impl<float, float4>(texture2d_array<float, access::read>, texture2d_array<float, access::read>, texture2d_array<float, access::write>, uint3);
 
     // 12. Exact 2x bilinear upsampling (PyTorch align_corners=False / MPSGraph centerResult=true).
+    // `srcRowOffset` reads the source at row + srcRowOffset, so strip upsampling
+    // reads directly from a full-size source texture without a tex_copy_rows pass.
     template<typename T, typename T4>
     kernel void tex_bilinear_2x_impl(
         texture2d_array<T, access::read> src [[texture(0)]],
         texture2d_array<T, access::write> dst [[texture(1)]],
+        constant uint& srcRowOffset [[buffer(0)]],
+        constant uint& srcHeight [[buffer(1)]],
         uint3 gid [[thread_position_in_grid]]
     ) {
         uint outW = dst.get_width();
         uint outH = dst.get_height();
         if (gid.x >= outW || gid.y >= outH || gid.z >= dst.get_array_size()) return;
         uint inW = src.get_width();
-        uint inH = src.get_height();
 
         float fx = clamp(0.5f * float(gid.x) - 0.25f, 0.0f, float(inW - 1));
-        float fy = clamp(0.5f * float(gid.y) - 0.25f, 0.0f, float(inH - 1));
+        float fy = clamp(0.5f * float(gid.y) - 0.25f, 0.0f, float(srcHeight - 1));
         uint x0 = uint(floor(fx));
         uint y0 = uint(floor(fy));
         uint x1 = min(x0 + 1, inW - 1);
-        uint y1 = min(y0 + 1, inH - 1);
+        uint y1 = min(y0 + 1, srcHeight - 1);
         float wx = fx - float(x0);
         float wy = fy - float(y0);
 
-        float4 v00 = float4(src.read(uint2(x0, y0), gid.z));
-        float4 v10 = float4(src.read(uint2(x1, y0), gid.z));
-        float4 v01 = float4(src.read(uint2(x0, y1), gid.z));
-        float4 v11 = float4(src.read(uint2(x1, y1), gid.z));
+        float4 v00 = float4(src.read(uint2(x0, y0 + srcRowOffset), gid.z));
+        float4 v10 = float4(src.read(uint2(x1, y0 + srcRowOffset), gid.z));
+        float4 v01 = float4(src.read(uint2(x0, y1 + srcRowOffset), gid.z));
+        float4 v11 = float4(src.read(uint2(x1, y1 + srcRowOffset), gid.z));
 
         float4 top = mix(v00, v10, wx);
         float4 bot = mix(v01, v11, wx);
         dst.write(T4(mix(top, bot, wy)), uint2(gid.x, gid.y), gid.z);
     }
-    template [[host_name("tex_bilinear_2x_f16")]] kernel void tex_bilinear_2x_impl<half, half4>(texture2d_array<half, access::read>, texture2d_array<half, access::write>, uint3);
-    template [[host_name("tex_bilinear_2x_f32")]] kernel void tex_bilinear_2x_impl<float, float4>(texture2d_array<float, access::read>, texture2d_array<float, access::write>, uint3);
+    template [[host_name("tex_bilinear_2x_f16")]] kernel void tex_bilinear_2x_impl<half, half4>(texture2d_array<half, access::read>, texture2d_array<half, access::write>, constant uint&, constant uint&, uint3);
+    template [[host_name("tex_bilinear_2x_f32")]] kernel void tex_bilinear_2x_impl<float, float4>(texture2d_array<float, access::read>, texture2d_array<float, access::write>, constant uint&, constant uint&, uint3);
+
+    // 12b. Fused RCU1 skip: skip = (a + b) + bilinear2x(coarse, coarseRowOffset),
+    // writes dstSkip = skip and dstRelu = max(skip, 0) in one pass. Replaces
+    // texAdd + texCopyRows + texBilinear2x + texAdd + texRelu (5 passes).
+    // `a` and `b` are the strip-sized textures; `coarse` is the full-resolution
+    // coarse feature read at coarseRowOffset (in coarse rows).
+    template<typename T, typename T4>
+    kernel void tex_rcu_skip_bilinear_relu_impl(
+        texture2d_array<T, access::read> a [[texture(0)]],
+        texture2d_array<T, access::read> b [[texture(1)]],
+        texture2d_array<T, access::read> coarse [[texture(2)]],
+        texture2d_array<T, access::write> dstSkip [[texture(3)]],
+        texture2d_array<T, access::write> dstRelu [[texture(4)]],
+        constant uint& coarseRowOffset [[buffer(0)]],
+        constant uint& coarseHeight [[buffer(1)]],
+        uint3 gid [[thread_position_in_grid]]
+    ) {
+        uint outW = dstSkip.get_width();
+        uint outH = dstSkip.get_height();
+        if (gid.x >= outW || gid.y >= outH || gid.z >= dstSkip.get_array_size()) return;
+        uint inW = coarse.get_width();
+        float fx = clamp(0.5f * float(gid.x) - 0.25f, 0.0f, float(inW - 1));
+        float fy = clamp(0.5f * float(gid.y) - 0.25f, 0.0f, float(coarseHeight - 1));
+        uint x0 = uint(floor(fx));
+        uint y0 = uint(floor(fy));
+        uint x1 = min(x0 + 1, inW - 1);
+        uint y1 = min(y0 + 1, coarseHeight - 1);
+        float wx = fx - float(x0);
+        float wy = fy - float(y0);
+        float4 v00 = float4(coarse.read(uint2(x0, y0 + coarseRowOffset), gid.z));
+        float4 v10 = float4(coarse.read(uint2(x1, y0 + coarseRowOffset), gid.z));
+        float4 v01 = float4(coarse.read(uint2(x0, y1 + coarseRowOffset), gid.z));
+        float4 v11 = float4(coarse.read(uint2(x1, y1 + coarseRowOffset), gid.z));
+        float4 up = mix(mix(v00, v10, wx), mix(v01, v11, wx), wy);
+        float4 skip = float4(a.read(uint2(gid.x, gid.y), gid.z)) + float4(b.read(uint2(gid.x, gid.y), gid.z)) + up;
+        dstSkip.write(T4(skip), uint2(gid.x, gid.y), gid.z);
+        dstRelu.write(T4(max(skip, float4(0.0f))), uint2(gid.x, gid.y), gid.z);
+    }
+    template [[host_name("tex_rcu_skip_bilinear_relu_f16")]] kernel void tex_rcu_skip_bilinear_relu_impl<half, half4>(texture2d_array<half, access::read>, texture2d_array<half, access::read>, texture2d_array<half, access::read>, texture2d_array<half, access::write>, texture2d_array<half, access::write>, constant uint&, constant uint&, uint3);
+    template [[host_name("tex_rcu_skip_bilinear_relu_f32")]] kernel void tex_rcu_skip_bilinear_relu_impl<float, float4>(texture2d_array<float, access::read>, texture2d_array<float, access::read>, texture2d_array<float, access::read>, texture2d_array<float, access::write>, texture2d_array<float, access::write>, constant uint&, constant uint&, uint3);
 
     // 13. PixelShuffle(scale) + bias + optional ReLU on texture2d_array.
     // Input has cout*scale*scale channels; output has cout channels at (W*scale, H*scale).
@@ -831,14 +1030,17 @@ final class MetalKernels {
     template [[host_name("tex_copy_rows_f16")]] kernel void tex_copy_rows_impl<half, half4>(texture2d_array<half, access::read>, texture2d_array<half, access::write>, constant uint&, constant uint&, constant uint&, uint3);
     template [[host_name("tex_copy_rows_f32")]] kernel void tex_copy_rows_impl<float, float4>(texture2d_array<float, access::read>, texture2d_array<float, access::write>, constant uint&, constant uint&, constant uint&, uint3);
 
-    // 15. Masked channel sum over valid rows [validStart ..< validEnd) -> writes [256] FP32 sums.
-    // Grid: (numSlices, 1, 1), TG: (256, 1, 1) (each thread sums across valid rows at x=tid).
+    // 15. Masked channel sum over valid rows [validStart ..< validEnd) -> writes
+    // [256] FP32 sums at outSum + outOffset (in floats). Grid: (numSlices, 1, 1),
+    // TG: (256, 1, 1) (each thread sums across valid rows at x=tid). `outOffset`
+    // lets multiple strips accumulate into distinct slots of one buffer.
     template<typename T>
     kernel void tex_masked_channel_sum_impl(
         texture2d_array<T, access::read> src [[texture(0)]],
         device float* outSum [[buffer(0)]],
         constant uint& validStart [[buffer(1)]],
         constant uint& validEnd [[buffer(2)]],
+        constant uint& outOffset [[buffer(3)]],
         uint slice [[threadgroup_position_in_grid]],
         uint tid [[thread_index_in_threadgroup]],
         uint simdLane [[thread_index_in_simdgroup]],
@@ -859,7 +1061,7 @@ final class MetalKernels {
             float4 v = (simdLane < 8) ? warpBuf[simdLane] : float4(0.0f);
             float4 total = float4(simd_sum(v.x), simd_sum(v.y), simd_sum(v.z), simd_sum(v.w));
             if (simdLane == 0) {
-                uint c = slice << 2;
+                uint c = outOffset + (slice << 2);
                 outSum[c]     = total.x;
                 outSum[c + 1] = total.y;
                 outSum[c + 2] = total.z;
@@ -867,8 +1069,8 @@ final class MetalKernels {
             }
         }
     }
-    template [[host_name("tex_masked_channel_sum_f16")]] kernel void tex_masked_channel_sum_impl<half>(texture2d_array<half, access::read>, device float*, constant uint&, constant uint&, uint, uint, uint, uint);
-    template [[host_name("tex_masked_channel_sum_f32")]] kernel void tex_masked_channel_sum_impl<float>(texture2d_array<float, access::read>, device float*, constant uint&, constant uint&, uint, uint, uint, uint);
+    template [[host_name("tex_masked_channel_sum_f16")]] kernel void tex_masked_channel_sum_impl<half>(texture2d_array<half, access::read>, device float*, constant uint&, constant uint&, constant uint&, uint, uint, uint, uint);
+    template [[host_name("tex_masked_channel_sum_f32")]] kernel void tex_masked_channel_sum_impl<float>(texture2d_array<float, access::read>, device float*, constant uint&, constant uint&, constant uint&, uint, uint, uint, uint);
 
     // 16. Fused mask_head.2 (32->1 1x1 conv) + bias + sigmoid + UInt8 quantization on valid rows.
     template<typename T>

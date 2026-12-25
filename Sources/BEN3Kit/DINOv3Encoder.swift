@@ -128,11 +128,17 @@ final class DINOv3Encoder {
         let prefixCount = BEN3ModelSpec.registerTokenCount + 1
         let hidden = BEN3ModelSpec.hiddenSize
         let mlpDim = hidden * 4
-        let chunkSize = 512
         let actType = runtime.precision.mpsDataType
         let elemBytes = runtime.precision.elementByteSize
         let isFP16 = runtime.precision.isFP16Activation
         let k = runtime.kernels
+        // Zero-copy fast path: packed FP16 weights read directly from the mmap
+        // (or group-64 INT8 dequantized on GPU). Falls back to the staging path
+        // for .pth / .fp32 / .mixed and when the pack buffer is unavailable.
+        let zeroCopyAvailable = weights.zeroCopyBuffer(named: layers[0].qWeight, targetType: actType, device: runtime.device) != nil
+            || weights.zeroCopyInt8Descriptors(named: layers[0].qWeight, device: runtime.device) != nil
+        let useZeroCopy = isFP16 && zeroCopyAvailable
+        let chunkSize = useZeroCopy ? 2048 : 512
 
         // Single in-place hidden state buffer xBuf (becomes feature 3 at layer 11).
         let xBuf = try runtime.makeSharedBuffer(byteLength: seqLen * hidden * elemBytes)
@@ -159,15 +165,31 @@ final class DINOv3Encoder {
                 memcpy(imgBuf.contents(), base, rgbaBytes)
             }
             image = nil
-
-            try weights.copyTensor(named: patchWeightName, into: patchWBuf, targetType: actType)
-            try weights.copyTensor(named: patchBiasName, into: patchBBuf, targetType: .float32)
-            try weights.copyTensor(named: clsTokenName, into: xBuf, byteOffset: 0, targetType: actType)
-            try weights.copyTensor(named: registerTokensName, into: xBuf, byteOffset: hidden * elemBytes, targetType: actType)
-
+            if useZeroCopy {
+                // Zero-copy Stage 0: prefix tokens + patch projection weight stay in the
+                // pack mmap; only the small patch bias is staged (it is read via kernel).
+                try weights.copyTensor(named: patchBiasName, into: patchBBuf, targetType: .float32)
+                if let clsZc = weights.zeroCopyBuffer(named: clsTokenName, targetType: actType, device: runtime.device) {
+                    memcpy(xBuf.contents(), clsZc.buffer.contents().advanced(by: clsZc.offset), hidden * elemBytes)
+                } else {
+                    try weights.copyTensor(named: clsTokenName, into: xBuf, byteOffset: 0, targetType: actType)
+                }
+                if let regZc = weights.zeroCopyBuffer(named: registerTokensName, targetType: actType, device: runtime.device) {
+                    memcpy(xBuf.contents().advanced(by: hidden * elemBytes),
+                           regZc.buffer.contents().advanced(by: regZc.offset),
+                           BEN3ModelSpec.registerTokenCount * hidden * elemBytes)
+                } else {
+                    try weights.copyTensor(named: registerTokensName, into: xBuf, byteOffset: hidden * elemBytes, targetType: actType)
+                }
+            } else {
+                try weights.copyTensor(named: patchWeightName, into: patchWBuf, targetType: actType)
+                try weights.copyTensor(named: patchBiasName, into: patchBBuf, targetType: .float32)
+                try weights.copyTensor(named: clsTokenName, into: xBuf, byteOffset: 0, targetType: actType)
+                try weights.copyTensor(named: registerTokensName, into: xBuf, byteOffset: hidden * elemBytes, targetType: actType)
+            }
             let cb = try runtime.makeCommandBuffer()
             let enc = try MetalRuntime.makeComputeEncoder(on: cb, label: "patch pack")
-            enc.setComputePipelineState(isFP16 ? k.patchPackRGBA8F16 : k.patchPackRGBA8F32)
+            enc.setComputePipelineState(k.patchPackRGBA8)
             enc.setBuffer(imgBuf, offset: 0, index: 0)
             enc.setBuffer(packedBuf, offset: 0, index: 1)
             var imgSizeU = UInt32(BEN3ModelSpec.inputSize)
@@ -182,7 +204,7 @@ final class DINOv3Encoder {
             enc.setBytes(&gridSizeU, length: 4, index: 3)
             enc.setBytes(&meanVec, length: MemoryLayout<SIMD3<Float>>.stride, index: 4)
             enc.setBytes(&invStdVec, length: MemoryLayout<SIMD3<Float>>.stride, index: 5)
-            enc.dispatchThreads(MTLSize(width: hidden, height: patchCount, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+            enc.dispatchThreads(MTLSize(width: BEN3ModelSpec.inputSize, height: BEN3ModelSpec.inputSize, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
             enc.endEncoding()
 
             let mmPatch = runtime.matrixMultiplication(
@@ -190,18 +212,23 @@ final class DINOv3Encoder {
                 resultRows: patchCount, resultColumns: hidden, interiorColumns: hidden
             )
             let packedMat = MPSMatrix(buffer: packedBuf, descriptor: MPSMatrixDescriptor(rows: patchCount, columns: hidden, rowBytes: hidden * elemBytes, dataType: actType))
-            let weightMat = MPSMatrix(buffer: patchWBuf, descriptor: MPSMatrixDescriptor(rows: hidden, columns: hidden, rowBytes: hidden * elemBytes, dataType: actType))
+            let weightMat: MPSMatrix
+            if let zc = useZeroCopy ? weights.zeroCopyBuffer(named: patchWeightName, targetType: actType, device: runtime.device) : nil {
+                weightMat = MPSMatrix(buffer: zc.buffer, offset: zc.offset, descriptor: MPSMatrixDescriptor(rows: hidden, columns: hidden, rowBytes: hidden * elemBytes, dataType: actType))
+            } else {
+                weightMat = MPSMatrix(buffer: patchWBuf, descriptor: MPSMatrixDescriptor(rows: hidden, columns: hidden, rowBytes: hidden * elemBytes, dataType: actType))
+            }
             let dstMat = MPSMatrix(buffer: xBuf, offset: prefixCount * hidden * elemBytes, descriptor: MPSMatrixDescriptor(rows: patchCount, columns: hidden, rowBytes: hidden * elemBytes, dataType: actType))
             mmPatch.encode(commandBuffer: cb, leftMatrix: packedMat, rightMatrix: weightMat, resultMatrix: dstMat)
 
             let bEnc = try MetalRuntime.makeComputeEncoder(on: cb, label: "patch bias")
-            bEnc.setComputePipelineState(isFP16 ? k.addBiasF16 : k.addBiasF32)
+            bEnc.setComputePipelineState(k.addBias)
             bEnc.setBuffer(xBuf, offset: prefixCount * hidden * elemBytes, index: 0)
             bEnc.setBuffer(patchBBuf, offset: 0, index: 1)
             var rU = UInt32(patchCount); var cU = UInt32(hidden)
             bEnc.setBytes(&rU, length: 4, index: 2)
             bEnc.setBytes(&cU, length: 4, index: 3)
-            bEnc.dispatchThreads(MTLSize(width: hidden, height: patchCount, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+            bEnc.dispatchThreads(MTLSize(width: hidden / 4, height: patchCount, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
             bEnc.endEncoding()
 
             cb.commit()
@@ -232,26 +259,59 @@ final class DINOv3Encoder {
         }
         var nextSavedSlot = 0
 
-        // Compact workspace (~16.5 MiB FP16 / ~33 MiB FP32) above the saved features:
-        // - slotK (6.0 MiB FP16): K [4101, 768] in Attention, Wup [3072, 768] (4.5 MiB) in MLP.
-        // - slotV (6.0 MiB FP16): V [4101, 768] in Attention, Wdown [768, 3072] (4.5 MiB) in MLP.
-        // - upOrAttnW (3.0 MiB FP16): Wk+Wv or Wq+Wo (2.25 MiB) in Attention, upChunk [512, 3072] in MLP.
+        // Zero-copy workspace (FP16): bufNorm [seqLen, 768] (one LayerNorm per block),
+        // slotKV [2*seqLen, 768] (K|V, later up projections), chunkB [chunkSize, 768],
+        // plus a 4.5 MiB FP16 scratch for GPU INT8 dequantization. Staging path
+        // keeps slotK/slotV/upOrAttnW/chunkA/chunkB as before.
         let projBytes = hidden * hidden * elemBytes
         let mlpWBytes = mlpDim * hidden * elemBytes
         let upChunkBytes = chunkSize * mlpDim * elemBytes
-        let slotK = try runtime.makeSharedBuffer(byteLength: max(seqLen * hidden * elemBytes, mlpWBytes))
-        let slotV = try runtime.makeSharedBuffer(byteLength: max(seqLen * hidden * elemBytes, mlpWBytes))
-        let upOrAttnW = try runtime.makeSharedBuffer(byteLength: max(2 * projBytes, upChunkBytes))
-        let chunkA = try runtime.makeSharedBuffer(byteLength: chunkSize * hidden * elemBytes)
-        let chunkB = try runtime.makeSharedBuffer(byteLength: chunkSize * hidden * elemBytes)
-        let vecBuf = try runtime.makeSharedBuffer(byteLength: (10 * hidden + mlpDim) * MemoryLayout<Float>.size)
+        let bufNorm: MTLBuffer?
+        let slotKV: MTLBuffer?
+        let int8Scratch: MTLBuffer?
+        let slotK: MTLBuffer?
+        let slotV: MTLBuffer?
+        let upOrAttnW: MTLBuffer?
+        let chunkA: MTLBuffer?
+        let chunkB: MTLBuffer
+        if useZeroCopy {
+            bufNorm = try runtime.makeSharedBuffer(byteLength: seqLen * hidden * elemBytes)
+            slotKV = try runtime.makeSharedBuffer(byteLength: 2 * seqLen * hidden * elemBytes)
+            chunkB = try runtime.makeSharedBuffer(byteLength: chunkSize * hidden * elemBytes)
+            int8Scratch = try runtime.makeSharedBuffer(byteLength: mlpWBytes)
+            slotK = nil
+            slotV = nil
+            upOrAttnW = nil
+            chunkA = nil
+        } else {
+            bufNorm = nil
+            slotKV = nil
+            int8Scratch = nil
+            slotK = try runtime.makeSharedBuffer(byteLength: max(seqLen * hidden * elemBytes, mlpWBytes))
+            slotV = try runtime.makeSharedBuffer(byteLength: max(seqLen * hidden * elemBytes, mlpWBytes))
+            upOrAttnW = try runtime.makeSharedBuffer(byteLength: max(2 * projBytes, upChunkBytes))
+            chunkA = try runtime.makeSharedBuffer(byteLength: chunkSize * hidden * elemBytes)
+            chunkB = try runtime.makeSharedBuffer(byteLength: chunkSize * hidden * elemBytes)
+        }
+        // One vecBuf per layer in the pending batch (4 in zero-copy mode):
+        // staging the next layer's vectors on CPU must never race the GPU
+        // reading an uncommitted command buffer's vectors.
+        let vecBufCount = useZeroCopy ? 4 : 1
+        var vecBufs: [MTLBuffer] = []
+        vecBufs.reserveCapacity(vecBufCount)
+        for _ in 0..<vecBufCount {
+            vecBufs.append(try runtime.makeSharedBuffer(byteLength: (10 * hidden + mlpDim) * MemoryLayout<Float>.size))
+        }
         defer {
-            MetalRuntime.purgeBufferIfStandalone(slotK)
-            MetalRuntime.purgeBufferIfStandalone(slotV)
-            MetalRuntime.purgeBufferIfStandalone(upOrAttnW)
-            MetalRuntime.purgeBufferIfStandalone(chunkA)
+            if let b = bufNorm { MetalRuntime.purgeBufferIfStandalone(b) }
+            if let b = slotKV { MetalRuntime.purgeBufferIfStandalone(b) }
+            if let b = int8Scratch { MetalRuntime.purgeBufferIfStandalone(b) }
+            if let b = slotK { MetalRuntime.purgeBufferIfStandalone(b) }
+            if let b = slotV { MetalRuntime.purgeBufferIfStandalone(b) }
+            if let b = upOrAttnW { MetalRuntime.purgeBufferIfStandalone(b) }
+            if let b = chunkA { MetalRuntime.purgeBufferIfStandalone(b) }
             MetalRuntime.purgeBufferIfStandalone(chunkB)
-            MetalRuntime.purgeBufferIfStandalone(vecBuf)
+            for b in vecBufs { MetalRuntime.purgeBufferIfStandalone(b) }
         }
 
         let f32 = MemoryLayout<Float>.size
@@ -274,11 +334,47 @@ final class DINOv3Encoder {
         let selectedSet = Set(BEN3ModelSpec.selectedFeatureLayers)
         let lastSelectedLayer = BEN3ModelSpec.selectedFeatureLayers.last ?? (BEN3ModelSpec.layerCount - 1)
 
-        for layer in layers {
-            // 1. Attention Pass 1: load Wk, Wv (2.25 MiB FP16) + 1D vectors -> build full K & V.
+        // Helper: resolve a GEMM right operand for a weight name — zero-copy pack
+        // buffer, GPU-dequantized int8 scratch (encoded into `cb` first), or the
+        // staged upOrAttnW/slotK/slotV buffer. Returns nil only when `cb` is nil
+        // and the weight must be staged by the caller.
+        func weightMatrix(
+            _ name: String,
+            cb: MTLCommandBuffer?,
+            rows: Int,
+            cols: Int,
+            rowBytes: Int,
+            stagedBuffer: MTLBuffer?,
+            stagedOffset: Int
+        ) throws -> MPSMatrix {
+            if useZeroCopy {
+                if let zc = weights.zeroCopyBuffer(named: name, targetType: actType, device: runtime.device) {
+                    return MPSMatrix(buffer: zc.buffer, offset: zc.offset,
+                                     descriptor: MPSMatrixDescriptor(rows: rows, columns: cols, rowBytes: rowBytes, dataType: actType))
+                }
+                if let d = weights.zeroCopyInt8Descriptors(named: name, device: runtime.device), let scratch = int8Scratch {
+                    // Dequantize this one weight on GPU into the scratch; the GEMM reads
+                    // scratch (rows=d.outer, cols=d.inner, rowBytes=d.inner*elemBytes).
+                    // NOTE: caller must not interleave another dequant of the same
+                    // scratch before this GEMM reads it.
+                    if let cb {
+                        try encodeDequantizeGroup64I8(cb: cb, desc: d, dst: scratch)
+                    }
+                    return MPSMatrix(buffer: scratch, offset: 0,
+                                     descriptor: MPSMatrixDescriptor(rows: d.outer, columns: d.inner, rowBytes: d.inner * elemBytes, dataType: actType))
+                }
+            }
+            guard let stagedBuffer else {
+                throw MetalRuntime.RuntimeError.invalidTensorData
+            }
+            return MPSMatrix(buffer: stagedBuffer, offset: stagedOffset,
+                             descriptor: MPSMatrixDescriptor(rows: rows, columns: cols, rowBytes: rowBytes, dataType: actType))
+        }
+
+        var vecBufIndex = 0
+        func stageVectorWeights(_ layer: LayerDescriptors) throws {
+            let vecBuf = vecBufs[vecBufIndex % vecBufs.count]
             try loadParallel([
-                { try weights.copyTensor(named: layer.kWeight, into: upOrAttnW, byteOffset: 0, targetType: actType) },
-                { try weights.copyTensor(named: layer.vWeight, into: upOrAttnW, byteOffset: projBytes, targetType: actType) },
                 {
                     try weights.copyTensor(named: layer.norm1Weight, into: vecBuf, byteOffset: offNorm1W, targetType: .float32)
                     try weights.copyTensor(named: layer.norm1Bias, into: vecBuf, byteOffset: offNorm1B, targetType: .float32)
@@ -293,18 +389,153 @@ final class DINOv3Encoder {
                     try weights.copyTensor(named: layer.layerScale2, into: vecBuf, byteOffset: offLS2, targetType: .float32)
                 }
             ])
+            vecBufIndex += 1
+        }
+        var cbLayersSinceCommit = 0
+        var pendingLayerCB: MTLCommandBuffer?
+        func commitPendingLayerCB() throws {
+            guard let cb = pendingLayerCB else { return }
+            cb.commit()
+            cb.waitUntilCompleted()
+            if let error = cb.error {
+                throw MetalRuntime.RuntimeError.gpuExecutionFailed(error.localizedDescription)
+            }
+            pendingLayerCB = nil
+        }
 
+        for layer in layers {
+            try stageVectorWeights(layer)
+            let vecBuf = vecBufs[(vecBufIndex - 1) % vecBufs.count]
+
+            if useZeroCopy, let bufNorm, let slotKV {
+                // Zero-copy path: ONE full LayerNorm per block, two GEMMs for
+                // K/V into slotKV, two chunks for Q/attn/Proj and for MLP.
+                if pendingLayerCB == nil { pendingLayerCB = try runtime.makeCommandBuffer() }
+                guard let cb = pendingLayerCB else { throw MetalRuntime.RuntimeError.invalidTensorData }
+                let halfBytes = seqLen * hidden * elemBytes
+                // Attention: norm1 once (full 4101).
+                try encodeLayerNorm(cb: cb, src: xBuf, srcOffset: 0, dst: bufNorm, gammaOffset: offNorm1W, betaOffset: offNorm1B, vecBuf: vecBuf, rows: seqLen)
+                // K -> slotKV[0..], V -> slotKV[half..] (full GEMMs).
+                let normFull = MPSMatrix(buffer: bufNorm, descriptor: MPSMatrixDescriptor(rows: seqLen, columns: hidden, rowBytes: hidden * elemBytes, dataType: actType))
+                let kOut = MPSMatrix(buffer: slotKV, offset: 0, descriptor: MPSMatrixDescriptor(rows: seqLen, columns: hidden, rowBytes: hidden * elemBytes, dataType: actType))
+                let vOut = MPSMatrix(buffer: slotKV, offset: halfBytes, descriptor: MPSMatrixDescriptor(rows: seqLen, columns: hidden, rowBytes: hidden * elemBytes, dataType: actType))
+                let mmKV = runtime.matrixMultiplication(transposeLeft: false, transposeRight: true, resultRows: seqLen, resultColumns: hidden, interiorColumns: hidden)
+                let wk = try weightMatrix(layer.kWeight, cb: cb, rows: hidden, cols: hidden, rowBytes: hidden * elemBytes, stagedBuffer: nil, stagedOffset: 0)
+                mmKV.encode(commandBuffer: cb, leftMatrix: normFull, rightMatrix: wk, resultMatrix: kOut)
+                try encodeBiasRoPE(cb: cb, data: slotKV, dataOffset: 0, biasBuf: vecBuf, biasOffset: offQBias, rows: seqLen, tokenOffset: 0, hasBias: false)
+                let wv = try weightMatrix(layer.vWeight, cb: cb, rows: hidden, cols: hidden, rowBytes: hidden * elemBytes, stagedBuffer: nil, stagedOffset: 0)
+                mmKV.encode(commandBuffer: cb, leftMatrix: normFull, rightMatrix: wv, resultMatrix: vOut)
+                try encodeAddBias(cb: cb, data: slotKV, dataOffset: halfBytes, biasBuf: vecBuf, biasOffset: offVBias, rows: seqLen, cols: hidden)
+
+                // Q / attention / Proj in two chunks (2048 + 2053). bufNorm rows are
+                // consumed once and reused as the attention output scratch.
+                var rowStart = 0
+                while rowStart < seqLen {
+                    let rows = min(chunkSize, seqLen - rowStart)
+                    let rowByteOff = rowStart * hidden * elemBytes
+                    let mmQ = runtime.matrixMultiplication(transposeLeft: false, transposeRight: true, resultRows: rows, resultColumns: hidden, interiorColumns: hidden)
+                    let normChunk = MPSMatrix(buffer: bufNorm, offset: rowByteOff, descriptor: MPSMatrixDescriptor(rows: rows, columns: hidden, rowBytes: hidden * elemBytes, dataType: actType))
+                    let qMat = MPSMatrix(buffer: chunkB, descriptor: MPSMatrixDescriptor(rows: rows, columns: hidden, rowBytes: hidden * elemBytes, dataType: actType))
+                    let wq = try weightMatrix(layer.qWeight, cb: cb, rows: hidden, cols: hidden, rowBytes: hidden * elemBytes, stagedBuffer: nil, stagedOffset: 0)
+                    mmQ.encode(commandBuffer: cb, leftMatrix: normChunk, rightMatrix: wq, resultMatrix: qMat)
+                    try encodeBiasRoPE(cb: cb, data: chunkB, dataOffset: 0, biasBuf: vecBuf, biasOffset: offQBias, rows: rows, tokenOffset: rowStart, hasBias: true)
+                    let faEnc = try MetalRuntime.makeComputeEncoder(on: cb, label: "FlashAttention")
+                    faEnc.setComputePipelineState(k.flashAttn)
+                    faEnc.setBuffer(chunkB, offset: 0, index: 0)
+                    faEnc.setBuffer(slotKV, offset: 0, index: 1)
+                    faEnc.setBuffer(slotKV, offset: halfBytes, index: 2)
+                    faEnc.setBuffer(bufNorm, offset: rowByteOff, index: 3)
+                    var qLenU = UInt32(rows); var kvLenU = UInt32(seqLen); var sc = scaleLog2
+                    faEnc.setBytes(&qLenU, length: 4, index: 4)
+                    faEnc.setBytes(&kvLenU, length: 4, index: 5)
+                    faEnc.setBytes(&sc, length: 4, index: 6)
+                    faEnc.dispatchThreadgroups(
+                        MTLSize(width: (rows + 31) / 32, height: BEN3ModelSpec.headCount, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                    )
+                    faEnc.endEncoding()
+                    let oMat = MPSMatrix(buffer: bufNorm, offset: rowByteOff, descriptor: MPSMatrixDescriptor(rows: rows, columns: hidden, rowBytes: hidden * elemBytes, dataType: actType))
+                    let projMat = MPSMatrix(buffer: chunkB, descriptor: MPSMatrixDescriptor(rows: rows, columns: hidden, rowBytes: hidden * elemBytes, dataType: actType))
+                    let wo = try weightMatrix(layer.oWeight, cb: cb, rows: hidden, cols: hidden, rowBytes: hidden * elemBytes, stagedBuffer: nil, stagedOffset: 0)
+                    mmQ.encode(commandBuffer: cb, leftMatrix: oMat, rightMatrix: wo, resultMatrix: projMat)
+                    try encodeResidual(cb: cb, dst: xBuf, dstOffset: rowByteOff, proj: chunkB, biasBuf: vecBuf, biasOffset: offOBias, lsOffset: offLS1, rows: rows, cols: hidden)
+                    rowStart += rows
+                }
+
+                // MLP: norm2 once (full 4101), then 2 chunks writing up into
+                // slotKV (K/V are dead) and down into chunkB.
+                try encodeLayerNorm(cb: cb, src: xBuf, srcOffset: 0, dst: bufNorm, gammaOffset: offNorm2W, betaOffset: offNorm2B, vecBuf: vecBuf, rows: seqLen)
+                rowStart = 0
+                while rowStart < seqLen {
+                    let rows = min(chunkSize, seqLen - rowStart)
+                    let rowByteOff = rowStart * hidden * elemBytes
+                    // slotKV holds ONE chunk's up projection at offset 0
+                    // (K/V are dead by the MLP phase); the down GEMM consumes
+                    // it before the next chunk overwrites it.
+                    let mmUp = runtime.matrixMultiplication(transposeLeft: false, transposeRight: true, resultRows: rows, resultColumns: mlpDim, interiorColumns: hidden)
+                    let normChunk = MPSMatrix(buffer: bufNorm, offset: rowByteOff, descriptor: MPSMatrixDescriptor(rows: rows, columns: hidden, rowBytes: hidden * elemBytes, dataType: actType))
+                    let upMat = MPSMatrix(buffer: slotKV, offset: 0, descriptor: MPSMatrixDescriptor(rows: rows, columns: mlpDim, rowBytes: mlpDim * elemBytes, dataType: actType))
+                    let wUp = try weightMatrix(layer.upWeight, cb: cb, rows: mlpDim, cols: hidden, rowBytes: hidden * elemBytes, stagedBuffer: nil, stagedOffset: 0)
+                    mmUp.encode(commandBuffer: cb, leftMatrix: normChunk, rightMatrix: wUp, resultMatrix: upMat)
+                    let gEnc = try MetalRuntime.makeComputeEncoder(on: cb, label: "GELU")
+                    gEnc.setComputePipelineState(k.biasGelu)
+                    gEnc.setBuffer(slotKV, offset: 0, index: 0)
+                    gEnc.setBuffer(vecBuf, offset: offUpBias, index: 1)
+                    var rU = UInt32(rows); var cU = UInt32(mlpDim)
+                    gEnc.setBytes(&rU, length: 4, index: 2)
+                    gEnc.setBytes(&cU, length: 4, index: 3)
+                    gEnc.dispatchThreads(MTLSize(width: mlpDim / 4, height: rows, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+                    gEnc.endEncoding()
+                    let mmDown = runtime.matrixMultiplication(transposeLeft: false, transposeRight: true, resultRows: rows, resultColumns: hidden, interiorColumns: mlpDim)
+                    let downMat = MPSMatrix(buffer: chunkB, descriptor: MPSMatrixDescriptor(rows: rows, columns: hidden, rowBytes: hidden * elemBytes, dataType: actType))
+                    let wDown = try weightMatrix(layer.downWeight, cb: cb, rows: hidden, cols: mlpDim, rowBytes: mlpDim * elemBytes, stagedBuffer: nil, stagedOffset: 0)
+                    mmDown.encode(commandBuffer: cb, leftMatrix: upMat, rightMatrix: wDown, resultMatrix: downMat)
+                    try encodeResidual(cb: cb, dst: xBuf, dstOffset: rowByteOff, proj: chunkB, biasBuf: vecBuf, biasOffset: offDownBias, lsOffset: offLS2, rows: rows, cols: hidden)
+                    rowStart += rows
+                }
+
+                if selectedSet.contains(layer.index) {
+                    if layer.index == lastSelectedLayer {
+                        selectedFeatures.append(Feature(buffer: xBuf, patchByteOffset: prefixCount * hidden * elemBytes, channelScales: nil, shape: [1, patchCount, hidden]))
+                    } else {
+                        let slot = savedFeatureSlots[nextSavedSlot]
+                        nextSavedSlot += 1
+                        if case .quantizedInt8(let featI8Buf, let scalesBuf) = slot {
+                            let qEnc = try MetalRuntime.makeComputeEncoder(on: cb, label: "feature quantize")
+                            qEnc.setComputePipelineState(k.quantizeFeaturesChI8PSO)
+                            qEnc.setBuffer(xBuf, offset: prefixCount * hidden * elemBytes, index: 0)
+                            qEnc.setBuffer(featI8Buf, offset: 0, index: 1)
+                            qEnc.setBuffer(scalesBuf, offset: 0, index: 2)
+                            var tokCountU = UInt32(patchCount)
+                            qEnc.setBytes(&tokCountU, length: 4, index: 3)
+                            qEnc.dispatchThreadgroups(MTLSize(width: 24, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 8, depth: 1))
+                            qEnc.endEncoding()
+                            selectedFeatures.append(Feature(buffer: featI8Buf, patchByteOffset: 0, channelScales: scalesBuf, shape: [1, patchCount, hidden]))
+                        }
+                    }
+                }
+                cbLayersSinceCommit += 1
+                if cbLayersSinceCommit >= 4 { try commitPendingLayerCB(); cbLayersSinceCommit = 0 }
+                continue
+            }
+
+            // Staging fallback (.pth / .fp32 / .mixed / zero-copy unavailable).
+            guard let slotK, let slotV, let upOrAttnW, let chunkA else {
+                throw MetalRuntime.RuntimeError.invalidTensorData
+            }
+            try loadParallel([
+                { try weights.copyTensor(named: layer.kWeight, into: upOrAttnW, byteOffset: 0, targetType: actType) },
+                { try weights.copyTensor(named: layer.vWeight, into: upOrAttnW, byteOffset: projBytes, targetType: actType) }
+            ])
             try autoreleasepool {
                 let cb = try runtime.makeCommandBuffer()
                 let wkMat = MPSMatrix(buffer: upOrAttnW, offset: 0, descriptor: MPSMatrixDescriptor(rows: hidden, columns: hidden, rowBytes: hidden * elemBytes, dataType: actType))
                 let wvMat = MPSMatrix(buffer: upOrAttnW, offset: projBytes, descriptor: MPSMatrixDescriptor(rows: hidden, columns: hidden, rowBytes: hidden * elemBytes, dataType: actType))
-
                 var rowStart = 0
                 while rowStart < seqLen {
                     let rows = min(chunkSize, seqLen - rowStart)
                     let rowByteOff = rowStart * hidden * elemBytes
                     try encodeLayerNorm(cb: cb, src: xBuf, srcOffset: rowByteOff, dst: chunkA, gammaOffset: offNorm1W, betaOffset: offNorm1B, vecBuf: vecBuf, rows: rows)
-
                     let mm = runtime.matrixMultiplication(transposeLeft: false, transposeRight: true, resultRows: rows, resultColumns: hidden, interiorColumns: hidden)
                     let normMat = MPSMatrix(buffer: chunkA, descriptor: MPSMatrixDescriptor(rows: rows, columns: hidden, rowBytes: hidden * elemBytes, dataType: actType))
                     let kMat = MPSMatrix(buffer: slotK, offset: rowByteOff, descriptor: MPSMatrixDescriptor(rows: rows, columns: hidden, rowBytes: hidden * elemBytes, dataType: actType))
@@ -315,38 +546,29 @@ final class DINOv3Encoder {
                     try encodeAddBias(cb: cb, data: slotV, dataOffset: rowByteOff, biasBuf: vecBuf, biasOffset: offVBias, rows: rows, cols: hidden)
                     rowStart += rows
                 }
-                cb.commit()
-                cb.waitUntilCompleted()
-                if let error = cb.error {
-                    throw MetalRuntime.RuntimeError.gpuExecutionFailed(error.localizedDescription)
-                }
+                cb.commit(); cb.waitUntilCompleted()
+                if let error = cb.error { throw MetalRuntime.RuntimeError.gpuExecutionFailed(error.localizedDescription) }
             }
-
-            // 2. Attention Pass 2: load Wq, Wo (2.25 MiB FP16) -> chunked Q -> FlashAttn -> O -> in-place residual.
             try loadParallel([
                 { try weights.copyTensor(named: layer.qWeight, into: upOrAttnW, byteOffset: 0, targetType: actType) },
                 { try weights.copyTensor(named: layer.oWeight, into: upOrAttnW, byteOffset: projBytes, targetType: actType) }
             ])
-
             try autoreleasepool {
                 let cb = try runtime.makeCommandBuffer()
                 let wqMat = MPSMatrix(buffer: upOrAttnW, offset: 0, descriptor: MPSMatrixDescriptor(rows: hidden, columns: hidden, rowBytes: hidden * elemBytes, dataType: actType))
                 let woMat = MPSMatrix(buffer: upOrAttnW, offset: projBytes, descriptor: MPSMatrixDescriptor(rows: hidden, columns: hidden, rowBytes: hidden * elemBytes, dataType: actType))
-
                 var rowStart = 0
                 while rowStart < seqLen {
                     let rows = min(chunkSize, seqLen - rowStart)
                     let rowByteOff = rowStart * hidden * elemBytes
                     try encodeLayerNorm(cb: cb, src: xBuf, srcOffset: rowByteOff, dst: chunkA, gammaOffset: offNorm1W, betaOffset: offNorm1B, vecBuf: vecBuf, rows: rows)
-
                     let mm = runtime.matrixMultiplication(transposeLeft: false, transposeRight: true, resultRows: rows, resultColumns: hidden, interiorColumns: hidden)
                     let normMat = MPSMatrix(buffer: chunkA, descriptor: MPSMatrixDescriptor(rows: rows, columns: hidden, rowBytes: hidden * elemBytes, dataType: actType))
                     let qMat = MPSMatrix(buffer: chunkB, descriptor: MPSMatrixDescriptor(rows: rows, columns: hidden, rowBytes: hidden * elemBytes, dataType: actType))
                     mm.encode(commandBuffer: cb, leftMatrix: normMat, rightMatrix: wqMat, resultMatrix: qMat)
                     try encodeBiasRoPE(cb: cb, data: chunkB, dataOffset: 0, biasBuf: vecBuf, biasOffset: offQBias, rows: rows, tokenOffset: rowStart, hasBias: true)
-
                     let faEnc = try MetalRuntime.makeComputeEncoder(on: cb, label: "FlashAttention")
-                    faEnc.setComputePipelineState(isFP16 ? k.flashAttnF16 : k.flashAttnF32)
+                    faEnc.setComputePipelineState(k.flashAttn)
                     faEnc.setBuffer(chunkB, offset: 0, index: 0)
                     faEnc.setBuffer(slotK, offset: 0, index: 1)
                     faEnc.setBuffer(slotV, offset: 0, index: 2)
@@ -355,126 +577,85 @@ final class DINOv3Encoder {
                     faEnc.setBytes(&qLenU, length: 4, index: 4)
                     faEnc.setBytes(&kvLenU, length: 4, index: 5)
                     faEnc.setBytes(&sc, length: 4, index: 6)
-                    let qTile = isFP16 ? 64 : 32
-                    let tgWidth = isFP16 ? 256 : 128
                     faEnc.dispatchThreadgroups(
-                        MTLSize(width: (rows + qTile - 1) / qTile, height: BEN3ModelSpec.headCount, depth: 1),
-                        threadsPerThreadgroup: MTLSize(width: tgWidth, height: 1, depth: 1)
+                        MTLSize(width: (rows + 31) / 32, height: BEN3ModelSpec.headCount, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
                     )
                     faEnc.endEncoding()
-
                     let oMat = MPSMatrix(buffer: chunkA, descriptor: MPSMatrixDescriptor(rows: rows, columns: hidden, rowBytes: hidden * elemBytes, dataType: actType))
                     let projMat = MPSMatrix(buffer: chunkB, descriptor: MPSMatrixDescriptor(rows: rows, columns: hidden, rowBytes: hidden * elemBytes, dataType: actType))
                     mm.encode(commandBuffer: cb, leftMatrix: oMat, rightMatrix: woMat, resultMatrix: projMat)
                     try encodeResidual(cb: cb, dst: xBuf, dstOffset: rowByteOff, proj: chunkB, biasBuf: vecBuf, biasOffset: offOBias, lsOffset: offLS1, rows: rows, cols: hidden)
                     rowStart += rows
                 }
-
-                cb.commit()
-                cb.waitUntilCompleted()
-                if let error = cb.error {
-                    throw MetalRuntime.RuntimeError.gpuExecutionFailed(error.localizedDescription)
-                }
+                cb.commit(); cb.waitUntilCompleted()
+                if let error = cb.error { throw MetalRuntime.RuntimeError.gpuExecutionFailed(error.localizedDescription) }
             }
-
-            // 3. MLP: load Wup into slotK and Wdown into slotV (K/V are dead; upOrAttnW holds 3 MiB upChunk).
             try loadParallel([
                 { try weights.copyTensor(named: layer.upWeight, into: slotK, byteOffset: 0, targetType: actType) },
                 { try weights.copyTensor(named: layer.downWeight, into: slotV, byteOffset: 0, targetType: actType) }
             ])
-
             try autoreleasepool {
                 let cb = try runtime.makeCommandBuffer()
                 let wUpMat = MPSMatrix(buffer: slotK, descriptor: MPSMatrixDescriptor(rows: mlpDim, columns: hidden, rowBytes: hidden * elemBytes, dataType: actType))
                 let wDownMat = MPSMatrix(buffer: slotV, descriptor: MPSMatrixDescriptor(rows: hidden, columns: mlpDim, rowBytes: mlpDim * elemBytes, dataType: actType))
-
                 var rowStart = 0
                 while rowStart < seqLen {
                     let rows = min(chunkSize, seqLen - rowStart)
                     let rowByteOff = rowStart * hidden * elemBytes
                     try encodeLayerNorm(cb: cb, src: xBuf, srcOffset: rowByteOff, dst: chunkA, gammaOffset: offNorm2W, betaOffset: offNorm2B, vecBuf: vecBuf, rows: rows)
-
                     let mmUp = runtime.matrixMultiplication(transposeLeft: false, transposeRight: true, resultRows: rows, resultColumns: mlpDim, interiorColumns: hidden)
                     let normMat = MPSMatrix(buffer: chunkA, descriptor: MPSMatrixDescriptor(rows: rows, columns: hidden, rowBytes: hidden * elemBytes, dataType: actType))
                     let upMat = MPSMatrix(buffer: upOrAttnW, descriptor: MPSMatrixDescriptor(rows: rows, columns: mlpDim, rowBytes: mlpDim * elemBytes, dataType: actType))
                     mmUp.encode(commandBuffer: cb, leftMatrix: normMat, rightMatrix: wUpMat, resultMatrix: upMat)
-
                     let gEnc = try MetalRuntime.makeComputeEncoder(on: cb, label: "GELU")
-                    gEnc.setComputePipelineState(isFP16 ? k.biasGeluF16 : k.biasGeluF32)
+                    gEnc.setComputePipelineState(k.biasGelu)
                     gEnc.setBuffer(upOrAttnW, offset: 0, index: 0)
                     gEnc.setBuffer(vecBuf, offset: offUpBias, index: 1)
                     var rU = UInt32(rows); var cU = UInt32(mlpDim)
                     gEnc.setBytes(&rU, length: 4, index: 2)
                     gEnc.setBytes(&cU, length: 4, index: 3)
-                    gEnc.dispatchThreads(MTLSize(width: mlpDim, height: rows, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+                    gEnc.dispatchThreads(MTLSize(width: mlpDim / 4, height: rows, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
                     gEnc.endEncoding()
-
                     let mmDown = runtime.matrixMultiplication(transposeLeft: false, transposeRight: true, resultRows: rows, resultColumns: hidden, interiorColumns: mlpDim)
                     let downMat = MPSMatrix(buffer: chunkB, descriptor: MPSMatrixDescriptor(rows: rows, columns: hidden, rowBytes: hidden * elemBytes, dataType: actType))
                     mmDown.encode(commandBuffer: cb, leftMatrix: upMat, rightMatrix: wDownMat, resultMatrix: downMat)
                     try encodeResidual(cb: cb, dst: xBuf, dstOffset: rowByteOff, proj: chunkB, biasBuf: vecBuf, biasOffset: offDownBias, lsOffset: offLS2, rows: rows, cols: hidden)
                     rowStart += rows
                 }
-
-                // Snapshot selected intermediate features (layers 2, 5, 8).
-                // In FP16 mode, compress intermediate features to per-channel symmetric INT8 (3 MiB each vs 6 MiB,
-                // empirically verified RMSE delta +0.00018 — visually indistinguishable on 4K displays).
                 if selectedSet.contains(layer.index) {
                     if layer.index == lastSelectedLayer {
-                        selectedFeatures.append(Feature(
-                            buffer: xBuf,
-                            patchByteOffset: prefixCount * hidden * elemBytes,
-                            channelScales: nil,
-                            shape: [1, patchCount, hidden]
-                        ))
+                        selectedFeatures.append(Feature(buffer: xBuf, patchByteOffset: prefixCount * hidden * elemBytes, channelScales: nil, shape: [1, patchCount, hidden]))
                     } else {
                         let slot = savedFeatureSlots[nextSavedSlot]
                         nextSavedSlot += 1
                         switch slot {
                         case .quantizedInt8(let featI8Buf, let scalesBuf):
                             let qEnc = try MetalRuntime.makeComputeEncoder(on: cb, label: "feature quantize")
-                            qEnc.setComputePipelineState(k.quantizeFeaturesChI8)
+                            qEnc.setComputePipelineState(k.quantizeFeaturesChI8PSO)
                             qEnc.setBuffer(xBuf, offset: prefixCount * hidden * elemBytes, index: 0)
                             qEnc.setBuffer(featI8Buf, offset: 0, index: 1)
                             qEnc.setBuffer(scalesBuf, offset: 0, index: 2)
                             var tokCountU = UInt32(patchCount)
                             qEnc.setBytes(&tokCountU, length: 4, index: 3)
-                            qEnc.dispatchThreadgroups(MTLSize(width: hidden, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                            qEnc.dispatchThreadgroups(MTLSize(width: 24, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 8, depth: 1))
                             qEnc.endEncoding()
-                            selectedFeatures.append(Feature(
-                                buffer: featI8Buf,
-                                patchByteOffset: 0,
-                                channelScales: scalesBuf,
-                                shape: [1, patchCount, hidden]
-                            ))
+                            selectedFeatures.append(Feature(buffer: featI8Buf, patchByteOffset: 0, channelScales: scalesBuf, shape: [1, patchCount, hidden]))
                         case .dense(let featBuf):
                             let featBytes = patchCount * hidden * elemBytes
                             let blit = try MetalRuntime.makeBlitEncoder(on: cb, label: "feature copy blit")
-                            blit.copy(
-                                from: xBuf,
-                                sourceOffset: prefixCount * hidden * elemBytes,
-                                to: featBuf,
-                                destinationOffset: 0,
-                                size: featBytes
-                            )
+                            blit.copy(from: xBuf, sourceOffset: prefixCount * hidden * elemBytes, to: featBuf, destinationOffset: 0, size: featBytes)
                             blit.endEncoding()
-                            selectedFeatures.append(Feature(
-                                buffer: featBuf,
-                                patchByteOffset: 0,
-                                channelScales: nil,
-                                shape: [1, patchCount, hidden]
-                            ))
+                            selectedFeatures.append(Feature(buffer: featBuf, patchByteOffset: 0, channelScales: nil, shape: [1, patchCount, hidden]))
                         }
                     }
                 }
-
-                cb.commit()
-                cb.waitUntilCompleted()
-                if let error = cb.error {
-                    throw MetalRuntime.RuntimeError.gpuExecutionFailed(error.localizedDescription)
-                }
+                cb.commit(); cb.waitUntilCompleted()
+                if let error = cb.error { throw MetalRuntime.RuntimeError.gpuExecutionFailed(error.localizedDescription) }
             }
         }
+
+        try commitPendingLayerCB()
 
         guard selectedFeatures.count == BEN3ModelSpec.selectedFeatureLayers.count else {
             throw EncoderError.missingResult
@@ -496,14 +677,37 @@ final class DINOv3Encoder {
     ) throws {
         let enc = try MetalRuntime.makeComputeEncoder(on: cb, label: "LayerNorm")
         let k = runtime.kernels
-        enc.setComputePipelineState(runtime.precision.isFP16Activation ? k.layerNormF16 : k.layerNormF32)
+        enc.setComputePipelineState(k.layerNorm)
         enc.setBuffer(src, offset: srcOffset, index: 0)
         enc.setBuffer(dst, offset: 0, index: 1)
         enc.setBuffer(vecBuf, offset: gammaOffset, index: 2)
         enc.setBuffer(vecBuf, offset: betaOffset, index: 3)
         var rU = UInt32(rows)
         enc.setBytes(&rU, length: 4, index: 4)
-        enc.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        enc.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 192, height: 1, depth: 1))
+        enc.endEncoding()
+    }
+
+    /// GPU-side group-64 INT8 dequantization of one packed weight into an FP16
+    /// scratch buffer, encoded inline in the caller's command buffer.
+    private func encodeDequantizeGroup64I8(
+        cb: MTLCommandBuffer,
+        desc: (buffer: MTLBuffer, dataOffset: Int, scaleOffset: Int, outer: Int, inner: Int),
+        dst: MTLBuffer
+    ) throws {
+        let enc = try MetalRuntime.makeComputeEncoder(on: cb, label: "dequantizeGroup64")
+        enc.setComputePipelineState(runtime.kernels.dequantizeGroup64I8)
+        enc.setBuffer(desc.buffer, offset: desc.dataOffset, index: 0)
+        enc.setBuffer(desc.buffer, offset: desc.scaleOffset, index: 1)
+        enc.setBuffer(dst, offset: 0, index: 2)
+        var outerU = UInt32(desc.outer)
+        var innerU = UInt32(desc.inner)
+        enc.setBytes(&outerU, length: 4, index: 3)
+        enc.setBytes(&innerU, length: 4, index: 4)
+        enc.dispatchThreads(
+            MTLSize(width: (desc.inner + 3) / 4, height: desc.outer, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+        )
         enc.endEncoding()
     }
 
@@ -519,7 +723,7 @@ final class DINOv3Encoder {
     ) throws {
         let enc = try MetalRuntime.makeComputeEncoder(on: cb, label: "BiasRoPE")
         let k = runtime.kernels
-        enc.setComputePipelineState(runtime.precision.isFP16Activation ? k.biasRoPEF16 : k.biasRoPEF32)
+        enc.setComputePipelineState(k.biasRoPE)
         enc.setBuffer(data, offset: dataOffset, index: 0)
         enc.setBuffer(biasBuf, offset: biasOffset, index: 1)
         enc.setBuffer(cosHalfBuf, offset: 0, index: 2)
@@ -545,13 +749,13 @@ final class DINOv3Encoder {
     ) throws {
         let enc = try MetalRuntime.makeComputeEncoder(on: cb, label: "AddBias")
         let k = runtime.kernels
-        enc.setComputePipelineState(runtime.precision.isFP16Activation ? k.addBiasF16 : k.addBiasF32)
+        enc.setComputePipelineState(k.addBias)
         enc.setBuffer(data, offset: dataOffset, index: 0)
         enc.setBuffer(biasBuf, offset: biasOffset, index: 1)
         var rU = UInt32(rows); var cU = UInt32(cols)
         enc.setBytes(&rU, length: 4, index: 2)
         enc.setBytes(&cU, length: 4, index: 3)
-        enc.dispatchThreads(MTLSize(width: cols, height: rows, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        enc.dispatchThreads(MTLSize(width: cols / 4, height: rows, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
         enc.endEncoding()
     }
 
@@ -568,7 +772,7 @@ final class DINOv3Encoder {
     ) throws {
         let enc = try MetalRuntime.makeComputeEncoder(on: cb, label: "Residual")
         let k = runtime.kernels
-        enc.setComputePipelineState(runtime.precision.isFP16Activation ? k.biasLayerScaleResidualF16 : k.biasLayerScaleResidualF32)
+        enc.setComputePipelineState(k.biasLayerScaleResidual)
         enc.setBuffer(dst, offset: dstOffset, index: 0)
         enc.setBuffer(proj, offset: 0, index: 1)
         enc.setBuffer(biasBuf, offset: biasOffset, index: 2)
@@ -576,7 +780,7 @@ final class DINOv3Encoder {
         var rU = UInt32(rows); var cU = UInt32(cols)
         enc.setBytes(&rU, length: 4, index: 4)
         enc.setBytes(&cU, length: 4, index: 5)
-        enc.dispatchThreads(MTLSize(width: cols, height: rows, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        enc.dispatchThreads(MTLSize(width: cols / 4, height: rows, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
         enc.endEncoding()
     }
 
