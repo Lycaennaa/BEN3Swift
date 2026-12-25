@@ -240,6 +240,29 @@ final class MetalRuntime {
         return MPSImage(texture: finalTex, featureChannels: channels)
     }
 
+    /// Allocates a 4-channel-packed `MTLTexture` (`.type2DArray`) directly
+    /// from the device as `.storageModePrivate`, never from `sharedHeap`.
+    /// For the large `path1` intermediate this keeps the shared heap free
+    /// for Fine/Tail strip textures instead of spilling them standalone.
+    func makePrivateTextureImage(width: Int, height: Int, channels: Int) throws -> MPSImage {
+        guard width > 0, height > 0, channels > 0, channels % 4 == 0 else {
+            throw RuntimeError.invalidTensorData
+        }
+        let desc = MTLTextureDescriptor()
+        desc.textureType = .type2DArray
+        desc.pixelFormat = precision.texturePixelFormat
+        desc.width = width
+        desc.height = height
+        desc.arrayLength = channels / 4
+        desc.storageMode = .private
+        desc.hazardTrackingMode = .tracked
+        desc.usage = [.shaderRead, .shaderWrite]
+        guard let texture = device.makeTexture(descriptor: desc) else {
+            throw RuntimeError.invalidTensorData
+        }
+        return MPSImage(texture: texture, featureChannels: channels)
+    }
+
     /// Allocates an anonymous mmap buffer that returns 100% of its physical pages to the kernel
     /// immediately on exit rather than lingering in malloc magazine caches.
     static func withTransientPageBuffer<T, R>(count: Int, _ body: (UnsafeMutablePointer<T>) throws -> R) throws -> R {

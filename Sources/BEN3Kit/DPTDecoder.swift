@@ -353,13 +353,13 @@ final class DPTDecoder {
             try self.encodeTexRelu(cb: cb, src: tL3, dst: tSkip)
             try self.encodeConv(cb: cb, conv: rcu1C1, src: tSkip, dst: tRcu1)
             try self.encodeConv(cb: cb, conv: rcu1C2, src: tRcu1, dst: tSkip)
-            try self.encodeTexAdd(cb: cb, a: tL3, b: tSkip, dst: tRcu1)
-            try self.encodeTexAdd(cb: cb, a: path4At64, b: tRcu1, dst: tSkip)
-            // resConfUnit2: relu -> conv1 -> conv2 -> residual add (into tRcu2)
-            try self.encodeTexRelu(cb: cb, src: tSkip, dst: tL3)
+            // Fused: tRcu1 = tL3 + tSkip + path4At64 (resConfUnit1 residual
+            // plus the path4 skip), then resConfUnit2's relu reads tRcu1.
+            try self.encodeTexAdd3(cb: cb, a: tL3, b: tSkip, c: path4At64, dst: tRcu1)
+            try self.encodeTexRelu(cb: cb, src: tRcu1, dst: tL3)
             try self.encodeConv(cb: cb, conv: rcu2C1, src: tL3, dst: tRcu2)
             try self.encodeConv(cb: cb, conv: rcu2C2, src: tRcu2, dst: tL3)
-            try self.encodeTexAdd(cb: cb, a: tSkip, b: tL3, dst: tRcu2)
+            try self.encodeTexAdd(cb: cb, a: tRcu1, b: tL3, dst: tRcu2)
             try self.encodeConv(cb: cb, conv: outConv, src: tRcu2, dst: path3At64)
         }
         return path3At64
@@ -370,9 +370,9 @@ final class DPTDecoder {
         path3At64: MPSImage
     ) throws -> MPSImage {
         // Strip-tiled Scale 2 in ONE command buffer: stripCount 2 for FP16
-        // (h64=40, 1.25x halo vs 2.00x at 8 strips) or 4 for FP32/mixed.
-        // All strip working textures are allocated once and reused.
-        let stripCount = runtime.precision.isFP16Activation ? 2 : 4
+        // Strip-tiled Scale 2 in ONE command buffer: stripCount 1 for FP16
+        // (h64=64, zero halo) or 4 for FP32/mixed. All strip working
+        let stripCount = runtime.precision.isFP16Activation ? 1 : 4
         let (h64, scale2Plans) = Self.makeScale2StripPlans(stripCount: stripCount)
         let h128 = h64 * 2
 
@@ -450,7 +450,8 @@ final class DPTDecoder {
         // Single-head hot path: 8 Fine strips (h64=12, h256=48, 1.50x halo)
         // and 2 Tail sub-strips (subH256=22, 1.375x halo). All-heads path:
         // same tiling, all 3 heads written into one 3 MiB output buffer.
-        let fineStripCount = isFP16 ? 8 : 8
+        let fineStripCount = isFP16 ? 4 : 8
+        let tailStripCount = isFP16 ? 16 : 8
         let (h64, finePlans) = Self.makeFineStripPlans(stripCount: fineStripCount)
         let h256 = h64 * 4
         let maskSize = BEN3ModelSpec.inputSize * BEN3ModelSpec.inputSize
@@ -474,7 +475,7 @@ final class DPTDecoder {
         let sumBuf = try runtime.makeSharedBuffer(byteLength: finePlans.count * 256 * MemoryLayout<Float>.size)
         defer { MetalRuntime.purgeBufferIfStandalone(sumBuf) }
 
-        let path1 = try runtime.makeTextureImage(width: 256, height: 256, channels: 256)
+        let path1 = try runtime.makePrivateTextureImage(width: 256, height: 256, channels: 256)
         defer { MetalRuntime.purgeTextureIfStandalone(path1.texture) }
         // ---- Fine: strips into a full path1, in batches of 2 command buffers
         // so MPS's temporary heap retires per batch instead of accumulating
@@ -610,7 +611,7 @@ final class DPTDecoder {
         // ---- Tail: fine strips x 2 sub-strips, batched 2 sub-strips per
         // command buffer (see Fine above). head0Convs / head2Weights /
         // head2Biases are indexed by slot into tailHeads.
-        let subCount = 2
+        let subCount = max(1, tailStripCount / fineStripCount)
         let (subH256, _) = Self.makeTailSubStripPlans(finePlan: finePlans[0], fineHeight256: h256, subCount: subCount)
         let subH512 = subH256 * 2
         let subH1024 = subH256 * 4
@@ -910,6 +911,17 @@ final class DPTDecoder {
         enc.setComputePipelineState(k.texRelu)
         enc.setTexture(src.texture, index: 0)
         enc.setTexture(dst.texture, index: 1)
+        enc.dispatchThreads(MTLSize(width: dst.width, height: dst.height, depth: dst.texture.arrayLength), threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 4))
+        enc.endEncoding()
+    }
+
+    private func encodeTexAdd3(cb: MTLCommandBuffer, a: MPSImage, b: MPSImage, c: MPSImage, dst: MPSImage) throws {
+        let enc = try MetalRuntime.makeComputeEncoder(on: cb, label: "texAdd3")
+        enc.setComputePipelineState(runtime.kernels.texAdd3)
+        enc.setTexture(a.texture, index: 0)
+        enc.setTexture(b.texture, index: 1)
+        enc.setTexture(c.texture, index: 2)
+        enc.setTexture(dst.texture, index: 3)
         enc.dispatchThreads(MTLSize(width: dst.width, height: dst.height, depth: dst.texture.arrayLength), threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 4))
         enc.endEncoding()
     }

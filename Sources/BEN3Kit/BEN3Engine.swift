@@ -21,6 +21,11 @@ public enum BEN3OutputMode: Equatable, Sendable {
     case mask(originalSize: Bool = false)
     /// Full-resolution cutout: transparent RGBA when `background == nil`, or composited onto a solid RGB background.
     case cutout(background: BEN3RGBColor? = nil, decontaminate: Bool = true)
+
+    var isCutout: Bool {
+        if case .cutout = self { return true }
+        return false
+    }
 }
 
 /// Summary returned after processing an image or animation.
@@ -258,29 +263,55 @@ public final class BEN3Engine {
         let totalFrames = sessions.reduce(0) { $0 + $1.0.frameDelays.count }
         if totalFrames == 1, let (session, outputURL) = sessions.first {
             let start = CFAbsoluteTimeGetCurrent()
-            let mask1024: Data = try autoreleasepool {
+            // For cutouts, decode the full-resolution frame in the
+            // background right after the 1024x1024 model input is
+            // ready, so the ~150 ms 12 MP JPEG decode overlaps GPU
+            // inference instead of running serially after it.
+            let decodeQueue = DispatchQueue(label: "ben3.fullres-decode", qos: .userInitiated)
+            let decodeGroup = DispatchGroup()
+            var fullRes: Result<FullResolutionFrame, Error>?
+            let shouldPrefetchFullRes = mode.isCutout
+            defer { decodeGroup.wait() }
+            var outW: Int = 0
+            var outH: Int = 0
+            let writer = try FrameOutputWriter(outputURL: outputURL, frameCount: 1, mode: mode)
+            try autoreleasepool {
                 let weights = try BEN3WeightStore(url: checkpointURL)
                 try weights.validatePrecision(precision)
                 weights.beginPageCachePrefetch()
                 let runtime = try MetalRuntime(precision: precision.runtimePrecision)
-
                 var features = try autoreleasepool { () throws -> [DINOv3Encoder.Feature] in
                     let encoder = try DINOv3Encoder(runtime: runtime, weights: weights)
                     var image: PreparedRGBA8Image? = try takeFirstFrame()
+                    if shouldPrefetchFullRes {
+                        decodeGroup.enter()
+                        decodeQueue.async {
+                            defer { decodeGroup.leave() }
+                            fullRes = Result { try session.decodeFullResolutionRGBA8(frameIndex: 0) }
+                        }
+                    }
                     return try encoder.run(consumingImage: &image, weights: weights)
                 }
                 // Single-frame fast path: head overrides are animated-only,
                 // so the classifier decides here regardless of the flag.
                 let decoder = try DPTDecoder(runtime: runtime, weights: weights, convCacheEnabled: false)
-                return try decoder.runMaskBytes(features: &features)
+                let mask1024 = try decoder.runMaskBytes(features: &features)
+                runtime.purgeScratchHeaps()
+                var predecoded: FullResolutionFrame? = nil
+                if shouldPrefetchFullRes {
+                    decodeGroup.wait()
+                    if let taken = fullRes { predecoded = try taken.get() }
+                    fullRes = nil
+                }
+                let (w, h) = try writer.appendFrame(
+                    mask1024: mask1024,
+                    session: session,
+                    frameIndex: 0,
+                    duration: session.frameDelays[0],
+                    predecodedSource: predecoded
+                )
+                outW = w; outH = h
             }
-            let writer = try FrameOutputWriter(outputURL: outputURL, frameCount: 1, mode: mode)
-            let (outW, outH) = try writer.appendFrame(
-                mask1024: mask1024,
-                session: session,
-                frameIndex: 0,
-                duration: session.frameDelays[0]
-            )
             try writer.finish()
             return [BEN3ProcessResult(
                 frameCount: 1,
@@ -369,6 +400,20 @@ public final class BEN3Engine {
         // sequencer (previous + one pending); the writer still receives every
         // frame in order. Disabled or short clips write straight through.
         var sequencer = FrameOutputPipeline.TemporalMaskSequencer()
+        // Cutout writes are serial on the background output queue, so
+        // compositing + encoding of frame i-1 overlaps GPU inference
+        // on frame i. A semaphore bounds it to one frame in flight.
+        // Sequencers (temporal/cleanup) still emit on the main thread.
+        let outputQueue = DispatchQueue(label: "ben3.output", qos: .userInitiated)
+        let outputSem = DispatchSemaphore(value: 1)
+        var outputError: Error?
+        let cleanupActive = backgroundCleanup && frameCount > 2
+        let canPipeline = frameCount > 1 && mode.isCutout && !temporalConsistency && !cleanupActive
+        // Always drain any in-flight background write before leaving runJob so
+        // `writer` and `session` are never torn down while in use.
+        defer {
+            if canPipeline { outputQueue.sync {} }
+        }
         func emitMask(_ index: Int, _ mask: Data) throws {
             let (w, h) = try writer.appendFrame(
                 mask1024: mask, session: session, frameIndex: index,
@@ -376,10 +421,80 @@ public final class BEN3Engine {
             )
             finalWidth = w; finalHeight = h
         }
+        func emitMaskPipelined(_ index: Int, _ mask: Data, _ predecoded: FullResolutionFrame) throws {
+            // Hold the semaphore so at most one frame's write is in flight.
+            _ = outputSem.wait(timeout: .distantFuture)
+            if let existingError = outputError {
+                outputSem.signal()
+                throw existingError
+            }
+            outputQueue.async {
+                defer { outputSem.signal() }
+                do {
+                    let (w, h) = try writer.appendFrame(
+                        mask1024: mask, session: session, frameIndex: index,
+                        duration: session.frameDelays[index],
+                        predecodedSource: predecoded
+                    )
+                    finalWidth = w; finalHeight = h
+                } catch {
+                    outputError = error
+                }
+            }
+        }
+        func drainOutputQueue() throws {
+            outputQueue.sync {}
+            if let error = outputError { throw error }
+        }
+        // Single-frame warm cutout (e.g. `serve`): overlap full-res decode behind GPU inference.
+        if frameCount == 1, mode.isCutout, !temporalConsistency, !cleanupActive {
+            let decodeQueue = DispatchQueue(label: "ben3.fullres-decode", qos: .userInitiated)
+            let decodeGroup = DispatchGroup()
+            var fullRes: Result<FullResolutionFrame, Error>?
+            defer { decodeGroup.wait() }
+            try autoreleasepool {
+                let prepared0: PreparedRGBA8Image
+                if let prefetched = prefetchedFirstFrame {
+                    prepared0 = try prefetched()
+                } else {
+                    prepared0 = try session.prepareRGBA8(frameIndex: 0)
+                }
+                decodeGroup.enter()
+                decodeQueue.async {
+                    defer { decodeGroup.leave() }
+                    fullRes = Result { try session.decodeFullResolutionRGBA8(frameIndex: 0) }
+                }
+                let mask1024 = try inferFrameMask(
+                    session: session,
+                    frameIndex: 0,
+                    prefetchedFirstFrame: { prepared0 },
+                    headOverride: effectiveHeadOverride
+                )
+                runtime.purgeScratchHeaps()
+                decodeGroup.wait()
+                var predecoded: FullResolutionFrame? = nil
+                if let taken = fullRes { predecoded = try taken.get() }
+                fullRes = nil
+                let (w, h) = try writer.appendFrame(
+                    mask1024: mask1024, session: session, frameIndex: 0,
+                    duration: session.frameDelays[0],
+                    predecodedSource: predecoded
+                )
+                finalWidth = w; finalHeight = h
+            }
+            try writer.finish()
+            return BEN3ProcessResult(
+                frameCount: 1,
+                width: finalWidth,
+                height: finalHeight,
+                outputPath: outputURL.path,
+                mode: mode,
+                elapsedSeconds: CFAbsoluteTimeGetCurrent() - start
+            )
+        }
         // Opt-in background cleanup needs each frame's three heads and
         // the previous frame's source. Stills and two-frame clips use
         // the single-mask path untouched.
-        let cleanupActive = backgroundCleanup && frameCount > 2
         var cleanupSequencer = FrameOutputPipeline.BackgroundCleanupSequencer(policy: .standard)
         for frameIndex in 0..<frameCount {
             try autoreleasepool {
@@ -410,7 +525,13 @@ public final class BEN3Engine {
                     prefetchedFirstFrame: frameIndex == 0 ? prefetchedFirstFrame : nil,
                     headOverride: effectiveHeadOverride
                 )
-                if temporalConsistency {
+                if canPipeline {
+                    // Predecode on the main thread (CGImageSource is not
+                    // thread-safe) right after inference, then hand the
+                    // mask + source to the background queue.
+                    let predecoded = try session.decodeFullResolutionRGBA8(frameIndex: frameIndex)
+                    try emitMaskPipelined(frameIndex, mask1024, predecoded)
+                } else if temporalConsistency {
                     try sequencer.push(frameIndex: frameIndex, totalFrames: frameCount,
                                        mask: mask1024, emit: emitMask)
                 } else {
@@ -432,6 +553,7 @@ public final class BEN3Engine {
         } else if temporalConsistency {
             try sequencer.finish(emit: emitMask)
         }
+        if canPipeline { try drainOutputQueue() }
         try writer.finish()
         runtime.purgeScratchHeaps()
         return BEN3ProcessResult(

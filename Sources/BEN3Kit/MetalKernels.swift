@@ -19,6 +19,9 @@ final class MetalKernels {
     let addBiasF32: MTLComputePipelineState?
     let flashAttnF16: MTLComputePipelineState?
     let flashAttnF32: MTLComputePipelineState?
+    let flashAttnHeadsF16: MTLComputePipelineState?
+    let biasRoPEToHeadsF16: MTLComputePipelineState?
+    let addBiasToHeadsF16: MTLComputePipelineState?
     let biasGeluF16: MTLComputePipelineState?
     let biasGeluF32: MTLComputePipelineState?
     let biasLayerScaleResidualF16: MTLComputePipelineState?
@@ -46,6 +49,8 @@ final class MetalKernels {
     let dequantizeGroup64I8F16: MTLComputePipelineState?
     let texRCUSkipBilinearReluF16: MTLComputePipelineState?
     let texRCUSkipBilinearReluF32: MTLComputePipelineState?
+    let texAdd3F16: MTLComputePipelineState?
+    let texAdd3F32: MTLComputePipelineState?
 
     init(device: MTLDevice, precision: MetalRuntime.ComputePrecision) throws {
         isFP16Activation = precision.isFP16Activation
@@ -55,6 +60,7 @@ final class MetalKernels {
             "patch_pack_rgba8_f16", "quantize_features_ch_i8", "layer_norm_f16",
             "bias_rope_inplace_f16", "add_bias_inplace_f16", "flash_attn_f16",
             "bias_gelu_inplace_f16", "bias_ls_residual_inplace_f16",
+            "bias_rope_to_heads_f16", "add_bias_to_heads_f16", "flash_attn_heads_f16", "tex_add_3_f16",
             "tokens_to_tex_f16", "tokens_i8_to_tex_f16",
             "tex_relu_f16", "tex_add_f16", "tex_bilinear_2x_f16",
             "tex_pixel_shuffle_bias_f16", "tex_copy_rows_f16",
@@ -64,7 +70,7 @@ final class MetalKernels {
             "patch_pack_rgba8_f32", "layer_norm_f32", "bias_rope_inplace_f32",
             "add_bias_inplace_f32", "flash_attn_f32", "bias_gelu_inplace_f32",
             "bias_ls_residual_inplace_f32", "tokens_to_tex_f32",
-            "tex_relu_f32", "tex_add_f32", "tex_bilinear_2x_f32",
+            "tex_relu_f32", "tex_add_f32", "tex_add_3_f32", "tex_bilinear_2x_f32",
             "tex_pixel_shuffle_bias_f32", "tex_copy_rows_f32",
             "tex_masked_channel_sum_f32", "tex_head1x1_sigmoid_u8_f32",
             "tex_im2col_f32", "nchw_bias_relu_to_tex_f32",
@@ -112,8 +118,13 @@ final class MetalKernels {
         biasRoPEF32 = byName["bias_rope_inplace_f32"]
         addBiasF16 = byName["add_bias_inplace_f16"]
         addBiasF32 = byName["add_bias_inplace_f32"]
+        texAdd3F16 = byName["tex_add_3_f16"]
+        texAdd3F32 = byName["tex_add_3_f32"]
         flashAttnF16 = byName["flash_attn_f16"]
         flashAttnF32 = byName["flash_attn_f32"]
+        flashAttnHeadsF16 = byName["flash_attn_heads_f16"]
+        biasRoPEToHeadsF16 = byName["bias_rope_to_heads_f16"]
+        addBiasToHeadsF16 = byName["add_bias_to_heads_f16"]
         biasGeluF16 = byName["bias_gelu_inplace_f16"]
         biasGeluF32 = byName["bias_gelu_inplace_f32"]
         biasLayerScaleResidualF16 = byName["bias_ls_residual_inplace_f16"]
@@ -153,6 +164,9 @@ final class MetalKernels {
     var biasRoPE: MTLComputePipelineState { require(isFP16Activation ? biasRoPEF16 : biasRoPEF32, "bias_rope_inplace") }
     var addBias: MTLComputePipelineState { require(isFP16Activation ? addBiasF16 : addBiasF32, "add_bias_inplace") }
     var flashAttn: MTLComputePipelineState { require(isFP16Activation ? flashAttnF16 : flashAttnF32, "flash_attn") }
+    var flashAttnHeads: MTLComputePipelineState { require(flashAttnHeadsF16, "flash_attn_heads_f16") }
+    var biasRoPEToHeads: MTLComputePipelineState { require(biasRoPEToHeadsF16, "bias_rope_to_heads_f16") }
+    var addBiasToHeads: MTLComputePipelineState { require(addBiasToHeadsF16, "add_bias_to_heads_f16") }
     var biasGelu: MTLComputePipelineState { require(isFP16Activation ? biasGeluF16 : biasGeluF32, "bias_gelu_inplace") }
     var biasLayerScaleResidual: MTLComputePipelineState { require(isFP16Activation ? biasLayerScaleResidualF16 : biasLayerScaleResidualF32, "bias_ls_residual_inplace") }
     var tokensToTex: MTLComputePipelineState { require(isFP16Activation ? tokensToTexF16 : tokensToTexF32, "tokens_to_tex") }
@@ -163,6 +177,7 @@ final class MetalKernels {
     var texPixelShuffleBias: MTLComputePipelineState { require(isFP16Activation ? texPixelShuffleBiasF16 : texPixelShuffleBiasF32, "tex_pixel_shuffle_bias") }
     var texCopyRows: MTLComputePipelineState { require(isFP16Activation ? texCopyRowsF16 : texCopyRowsF32, "tex_copy_rows") }
     var texMaskedChannelSum: MTLComputePipelineState { require(isFP16Activation ? texMaskedChannelSumF16 : texMaskedChannelSumF32, "tex_masked_channel_sum") }
+    var texAdd3: MTLComputePipelineState { require(isFP16Activation ? texAdd3F16 : texAdd3F32, "tex_add_3") }
     var texHead1x1SigmoidU8: MTLComputePipelineState { require(isFP16Activation ? texHead1x1SigmoidU8F16 : texHead1x1SigmoidU8F32, "tex_head1x1_sigmoid_u8") }
     var texIm2Col: MTLComputePipelineState { require(texIm2ColF32, "tex_im2col_f32") }
     var nchwBiasReluToTex: MTLComputePipelineState { require(nchwBiasReluToTexF32, "nchw_bias_relu_to_tex_f32") }
@@ -454,6 +469,241 @@ final class MetalKernels {
     template [[host_name("add_bias_inplace_f16")]] kernel void add_bias_inplace_impl<half, half4>(device half*, device const float*, constant uint&, constant uint&, uint2);
     template [[host_name("add_bias_inplace_f32")]] kernel void add_bias_inplace_impl<float, float4>(device float*, device const float*, constant uint&, constant uint&, uint2);
 
+    // 4b. FP16-only: optional bias + exact DINOv3 half-RoPE + optional pre-scale
+    //     from [rows, 768] row-major src into head-contiguous dst
+    //     [12, paddedRows, 64], zero-filling rows rows..<paddedRows.
+    //     One thread per (head, row, pairDim): grid (32, paddedRows, 12).
+    //     hasBias: 1 adds FP32 bias[768] before RoPE; scale multiplies the
+    //     rotated pair (scaleLog2 for Q, 1.0 for K).
+    kernel void bias_rope_to_heads_f16(
+        device const half* src [[buffer(0)]],
+        device half* dst [[buffer(1)]],
+        device const float* bias [[buffer(2)]],
+        device const float* cosHalf [[buffer(3)]],
+        device const float* sinHalf [[buffer(4)]],
+        constant uint& rows [[buffer(5)]],
+        constant uint& paddedRows [[buffer(6)]],
+        constant uint& hasBias [[buffer(7)]],
+        constant float& scale [[buffer(8)]],
+        uint3 gid [[thread_position_in_grid]]
+    ) {
+        uint d = gid.x;      // 0..<32 pair dim
+        uint r = gid.y;      // 0..<paddedRows
+        uint head = gid.z;   // 0..<12
+        uint dstIdx = ((head * paddedRows) + r) << 6;
+        uint c0 = (head << 6) + d;
+        uint c1 = c0 + 32;
+        if (r >= rows) {
+            dst[dstIdx + d] = 0.0h;
+            dst[dstIdx + d + 32] = 0.0h;
+            return;
+        }
+        device const half* rowPtr = src + r * 768;
+        float x0 = float(rowPtr[c0]) + (hasBias ? bias[c0] : 0.0f);
+        float x1 = float(rowPtr[c1]) + (hasBias ? bias[c1] : 0.0f);
+        uint ropeIdx = r * 32 + d;
+        float cv = cosHalf[ropeIdx];
+        float sv = sinHalf[ropeIdx];
+        dst[dstIdx + d] = half((x0 * cv - x1 * sv) * scale);
+        dst[dstIdx + d + 32] = half((x1 * cv + x0 * sv) * scale);
+    }
+
+    // 4c. FP16-only: [rows, 768] row-major src + FP32 bias[768] into
+    //     head-contiguous dst [12, paddedRows, 64], zero-filling rows
+    //     rows..<paddedRows. Grid (64, paddedRows, 12) in 4-column units.
+    kernel void add_bias_to_heads_f16(
+        device const half* src [[buffer(0)]],
+        device half* dst [[buffer(1)]],
+        device const float* bias [[buffer(2)]],
+        constant uint& rows [[buffer(3)]],
+        constant uint& paddedRows [[buffer(4)]],
+        uint3 gid [[thread_position_in_grid]]
+    ) {
+        uint c0 = gid.x << 2;   // 0..<64 in 4-column units
+        uint r = gid.y;         // 0..<paddedRows
+        uint head = gid.z;      // 0..<12
+        uint dstIdx = ((head * paddedRows) + r) << 6;
+        if (r >= rows) {
+            *(device half4*)(dst + dstIdx + c0) = half4(0.0h);
+            return;
+        }
+        uint srcIdx = r * 768 + (head << 6) + c0;
+        float4 b = float4(bias[head * 64 + c0], bias[head * 64 + c0 + 1],
+                          bias[head * 64 + c0 + 2], bias[head * 64 + c0 + 3]);
+        *(device half4*)(dst + dstIdx + c0) =
+            half4(float4(*(device const half4*)(src + srcIdx)) + b);
+    }
+
+    // 5a. Direct-L1 head-contiguous FlashAttention-2 (FP16).
+    //     Q/K/V are head-major [12, kvStride, 64] where kvStride = ceil(kvLen/32)*32;
+    //     K and V rows kvLen..<kvStride are zero-padded by the conversion kernels,
+    //     so simdgroup_load straight from device memory never reads OOB.
+    //     Q_TILE=64, KV_TILE=32, 4 independent simdgroups (16 Q rows each, 2x reuse
+    //     of every K/V tile across m=0,1), ZERO threadgroup_barriers in the entire
+    //     kernel, 24 KB threadgroup memory (sAcc reused for initial Q load), exact
+    //     FP32 Q@K^T, in-kernel FP32 scaleLog2, and FP32 accO.
+    //     Dispatch: width = ceil(qLen / 64), height = 12, threadsPerTG = 128.
+    kernel void flash_attn_heads_f16(
+        device const half* Q [[buffer(0)]],
+        device const half* K [[buffer(1)]],
+        device const half* V [[buffer(2)]],
+        device half* O [[buffer(3)]],
+        constant uint& qLen [[buffer(4)]],
+        constant uint& kvStride [[buffer(5)]],
+        constant uint& kvLen [[buffer(6)]],
+        constant float& scaleLog2 [[buffer(7)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint simdLane [[thread_index_in_simdgroup]],
+        uint simdGroup [[simdgroup_index_in_threadgroup]]
+    ) {
+        constexpr uint HEAD_DIM = 64;
+        constexpr uint Q_TILE = 64;
+        constexpr uint KV_TILE = 32;
+
+        uint qBlockStart = tgid.x * Q_TILE;
+        uint headIdx = tgid.y;
+
+        device const half* Qh = Q + headIdx * (kvStride * HEAD_DIM);
+        device const half* Kh = K + headIdx * (kvStride * HEAD_DIM);
+        device const half* Vh = V + headIdx * (kvStride * HEAD_DIM);
+
+        threadgroup half sQ[Q_TILE * HEAD_DIM];     // 8 KB (2 KB / simdgroup)
+        threadgroup float sBuf[Q_TILE * KV_TILE];   // 8 KB (2 KB / simdgroup = 16x32 OR 8x64 floats)
+
+        uint sgRowStart = simdGroup * 16;
+        threadgroup half* sgQ = sQ + sgRowStart * HEAD_DIM;
+        threadgroup float* sgBuf = sBuf + sgRowStart * KV_TILE;
+
+        // Each simdgroup loads its own 16 Q rows into sgQ (16 * 64 = 1024 halfs = 256 half4s).
+        for (uint idx = simdLane; idx < (16 * HEAD_DIM) / 4; idx += 32) {
+            uint elem = idx * 4;
+            uint r = elem >> 6;
+            uint c = elem & 63;
+            uint gr = qBlockStart + sgRowStart + r;
+            half4 v = (gr < qLen) ? *(device const half4*)(Qh + gr * HEAD_DIM + c) : half4(0.0h);
+            *(threadgroup half4*)(sgQ + elem) = v;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 accO[2][8];
+        for (uint m = 0; m < 2; m++) {
+            for (uint j = 0; j < 8; j++) accO[m][j] = simdgroup_float8x8(0.0f);
+        }
+
+        // 32 lanes cover 16 rows: 2 lanes per row, 16 KV columns per lane.
+        uint localRow = simdLane >> 1;
+        uint subLane = simdLane & 1;
+        float rowMax = -INFINITY;
+        float rowSum = 0.0f;
+
+        uint numKVTiles = (kvLen + KV_TILE - 1) / KV_TILE;
+        for (uint tile = 0; tile < numKVTiles; tile++) {
+            uint kvStart = tile * KV_TILE;
+
+            // Q @ K^T: load q0/q1 from fast TG SRAM (sgQ) and kMat once per (n,k) for 2x reuse.
+            for (uint n = 0; n < 4; n++) {
+                simdgroup_float8x8 s0 = simdgroup_float8x8(0.0f);
+                simdgroup_float8x8 s1 = simdgroup_float8x8(0.0f);
+                for (uint k = 0; k < 8; k++) {
+                    simdgroup_half8x8 q0, q1, kMat;
+                    simdgroup_load(q0, sgQ + k * 8, HEAD_DIM);
+                    simdgroup_load(q1, sgQ + 8 * HEAD_DIM + k * 8, HEAD_DIM);
+                    simdgroup_load(kMat, Kh + (kvStart + n * 8) * HEAD_DIM + k * 8, HEAD_DIM, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(s0, q0, kMat, s0);
+                    simdgroup_multiply_accumulate(s1, q1, kMat, s1);
+                }
+                simdgroup_store(s0, sgBuf + n * 8, KV_TILE);
+                simdgroup_store(s1, sgBuf + 8 * KV_TILE + n * 8, KV_TILE);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            threadgroup float* rowS = sgBuf + localRow * KV_TILE;
+            float vals[16];
+            float tileMax = -INFINITY;
+            for (uint i = 0; i < 16; i++) {
+                uint col = subLane + i * 2;
+                float v = ((kvStart + col) < kvLen) ? (rowS[col] * scaleLog2) : -INFINITY;
+                vals[i] = v;
+                tileMax = max(tileMax, v);
+            }
+            tileMax = max(tileMax, simd_shuffle_xor(tileMax, 1));
+
+            float newMax = max(rowMax, tileMax);
+            float alpha = (tile == 0) ? 0.0f : exp2(rowMax - newMax);
+            bool needRescale = (tile > 0) && (newMax > rowMax);
+
+            float tileSum = 0.0f;
+            for (uint i = 0; i < 16; i++) {
+                uint col = subLane + i * 2;
+                float e = ((kvStart + col) < kvLen) ? exp2(vals[i] - newMax) : 0.0f;
+                vals[i] = e;
+                tileSum += e;
+            }
+            tileSum += simd_shuffle_xor(tileSum, 1);
+
+            rowMax = newMax;
+            rowSum = (tile == 0) ? tileSum : (rowSum * alpha + tileSum);
+
+            if (simd_any(needRescale)) {
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                // Rescale m=0 (rows 0..7) and m=1 (rows 8..15) sequentially in sgBuf (8x64 floats).
+                for (uint m = 0; m < 2; m++) {
+                    for (uint j = 0; j < 8; j++) {
+                        simdgroup_store(accO[m][j], sgBuf + j * 8, HEAD_DIM);
+                    }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    if (needRescale && (localRow >= m * 8) && (localRow < (m + 1) * 8)) {
+                        threadgroup float* rowO = sgBuf + (localRow - m * 8) * HEAD_DIM;
+                        for (uint c = subLane; c < HEAD_DIM; c += 2) rowO[c] *= alpha;
+                    }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    for (uint j = 0; j < 8; j++) {
+                        simdgroup_load(accO[m][j], sgBuf + j * 8, HEAD_DIM);
+                    }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+
+            // P @ V: write P row as half into sgP (aliases sgBuf), load each V tile once for m=0,1.
+            threadgroup half* sgP = (threadgroup half*)sgBuf;
+            for (uint i = 0; i < 16; i++) {
+                sgP[localRow * KV_TILE + subLane + i * 2] = half(vals[i]);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint k = 0; k < 4; k++) {
+                simdgroup_half8x8 p0, p1;
+                simdgroup_load(p0, sgP + k * 8, KV_TILE);
+                simdgroup_load(p1, sgP + 8 * KV_TILE + k * 8, KV_TILE);
+                for (uint j = 0; j < 8; j++) {
+                    simdgroup_half8x8 vMat;
+                    simdgroup_load(vMat, Vh + (kvStart + k * 8) * HEAD_DIM + j * 8, HEAD_DIM);
+                    simdgroup_multiply_accumulate(accO[0][j], p0, vMat, accO[0][j]);
+                    simdgroup_multiply_accumulate(accO[1][j], p1, vMat, accO[1][j]);
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        // Write m=0 (rows 0..7) and m=1 (rows 8..15) sequentially through sgBuf (8x64 floats).
+        float invSum = 1.0f / rowSum;
+        for (uint m = 0; m < 2; m++) {
+            for (uint j = 0; j < 8; j++) {
+                simdgroup_store(accO[m][j], sgBuf + j * 8, HEAD_DIM);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if ((localRow >= m * 8) && (localRow < (m + 1) * 8)) {
+                uint globalRow = qBlockStart + sgRowStart + localRow;
+                if (globalRow < qLen) {
+                    threadgroup float* rowO = sgBuf + (localRow - m * 8) * HEAD_DIM;
+                    device half* dstRow = O + (globalRow * 768 + headIdx * 64);
+                    for (uint c = subLane; c < HEAD_DIM; c += 2) {
+                        dstRow[c] = half(rowO[c] * invSum);
+                    }
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
     // 5. FlashAttention-2 (FP16: Q_TILE=32, KV_TILE=64, 128 threads, 4 simdgroups,
     //    16 KB threadgroup memory, base-2 exp2 online softmax).
     //    Each simdgroup owns 8 disjoint Q rows: scores in sWork[sgRowStart..+8],
@@ -900,6 +1150,25 @@ final class MetalKernels {
     }
     template [[host_name("tex_add_f16")]] kernel void tex_add_impl<half, half4>(texture2d_array<half, access::read>, texture2d_array<half, access::read>, texture2d_array<half, access::write>, uint3);
     template [[host_name("tex_add_f32")]] kernel void tex_add_impl<float, float4>(texture2d_array<float, access::read>, texture2d_array<float, access::read>, texture2d_array<float, access::write>, uint3);
+
+    // 11b. Three-input texture addition: dst = a + b + c (Scale 3 residual
+    //     + skip fusion; replaces two tex_add passes).
+    template<typename T, typename T4>
+    kernel void tex_add_3_impl(
+        texture2d_array<T, access::read> a [[texture(0)]],
+        texture2d_array<T, access::read> b [[texture(1)]],
+        texture2d_array<T, access::read> c [[texture(2)]],
+        texture2d_array<T, access::write> dst [[texture(3)]],
+        uint3 gid [[thread_position_in_grid]]
+    ) {
+        if (gid.x >= dst.get_width() || gid.y >= dst.get_height() || gid.z >= dst.get_array_size()) return;
+        float4 va = float4(a.read(uint2(gid.x, gid.y), gid.z));
+        float4 vb = float4(b.read(uint2(gid.x, gid.y), gid.z));
+        float4 vc = float4(c.read(uint2(gid.x, gid.y), gid.z));
+        dst.write(T4(va + vb + vc), uint2(gid.x, gid.y), gid.z);
+    }
+    template [[host_name("tex_add_3_f16")]] kernel void tex_add_3_impl<half, half4>(texture2d_array<half, access::read>, texture2d_array<half, access::read>, texture2d_array<half, access::read>, texture2d_array<half, access::write>, uint3);
+    template [[host_name("tex_add_3_f32")]] kernel void tex_add_3_impl<float, float4>(texture2d_array<float, access::read>, texture2d_array<float, access::read>, texture2d_array<float, access::read>, texture2d_array<float, access::write>, uint3);
 
     // 12. Exact 2x bilinear upsampling (PyTorch align_corners=False / MPSGraph centerResult=true).
     // `srcRowOffset` reads the source at row + srcRowOffset, so strip upsampling

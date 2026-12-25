@@ -74,9 +74,12 @@ enum FrameOutputPipeline {
         session: ImagePreprocessor.ImageSourceSession,
         frameIndex: Int,
         background: BEN3RGBColor?,
-        decontaminate: Bool
+        decontaminate: Bool,
+        predecodedSource: FullResolutionFrame? = nil
     ) throws -> (rgba8: Data, width: Int, height: Int) {
-        var source = try session.decodeFullResolutionRGBA8(frameIndex: frameIndex)
+        // Reuse a full-resolution decode the caller already performed
+        // (e.g. prefetched while the GPU ran) instead of decoding twice.
+        var source = try predecodedSource ?? session.decodeFullResolutionRGBA8(frameIndex: frameIndex)
         let resizedMask = try ImageCompositor.resizeMask(
             mask1024,
             fromWidth: BEN3ModelSpec.inputSize,
@@ -419,7 +422,8 @@ final class FrameOutputWriter {
         mask1024: Data,
         session: ImagePreprocessor.ImageSourceSession,
         frameIndex: Int,
-        duration: Double
+        duration: Double,
+        predecodedSource: FullResolutionFrame? = nil
     ) throws -> (width: Int, height: Int) {
         switch channel {
         case .mask(let originalSize, let sink):
@@ -438,7 +442,8 @@ final class FrameOutputWriter {
                 session: session,
                 frameIndex: frameIndex,
                 background: background,
-                decontaminate: decontaminate
+                decontaminate: decontaminate,
+                predecodedSource: predecodedSource
             )
             try sink.write(rgba8: prepared.rgba8, width: prepared.width, height: prepared.height, duration: duration)
             return (prepared.width, prepared.height)
