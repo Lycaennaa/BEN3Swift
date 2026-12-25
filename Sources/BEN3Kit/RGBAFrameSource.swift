@@ -142,9 +142,12 @@ func prepareModelInput(pixels: Data, width: Int, height: Int,
     // Uninitialized allocation: vImageScale_ARGB8888 overwrites every output byte
     // in both the opaque and premultiplied paths; fall back to zero-filled Data
     // when malloc fails or the buffer is small.
-    var out = Data(count: size * size * 4)
-    if size * size * 4 >= 65_536, let ptr = malloc(size * size * 4) {
-        out = Data(bytesNoCopy: ptr, count: size * size * 4, deallocator: .free)
+    let outByteCount = size * size * 4
+    var out: Data
+    if outByteCount >= 65_536, let ptr = malloc(outByteCount) {
+        out = Data(bytesNoCopy: ptr, count: outByteCount, deallocator: .free)
+    } else {
+        out = Data(count: outByteCount)
     }
     // Premultiply, resample at high quality, then unpremultiply.
     // vImageScale treats each channel independently, so scaling

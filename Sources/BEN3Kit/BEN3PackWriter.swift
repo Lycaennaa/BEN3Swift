@@ -227,9 +227,8 @@ extension BEN3PackFile {
                         var vec = UnsafeRawPointer(blk.advanced(by: i))
                             .loadUnaligned(as: SIMD8<Float>.self) * invScale
                         vec = vec.rounded(.toNearestOrEven)
-                        var notNaN = SIMD8<Float>(repeating: 1)
-                        for k in 0..<8 where vec[k].isNaN { notNaN[k] = 0 }
-                        vec = vec * notNaN
+                        // Replace NaN lanes branchlessly with -127 (matching lrintf(NaN) -> INT64_MIN -> -127).
+                        vec.replace(with: SIMD8<Float>(repeating: -127), where: vec .!= vec)
                         let q = SIMD8<Int8>(simd_clamp(vec,
                             SIMD8<Float>(repeating: -127), SIMD8<Float>(repeating: 127)))
                         UnsafeMutableRawPointer(qBlk.advanced(by: i))

@@ -50,54 +50,43 @@ enum BEN3PackExporter {
         // prepared payload is a self-contained owned copy; once written it is
         // released. Read-only loader + mmap make producer concurrency safe.
         let parallelWindow = 4
-        var prepared: [PreparedActionResult?] = []
-        prepared.reserveCapacity(plan.actions.count)
-        let lock = NSLock()
+        var prepared = [PreparedActionResult?](repeating: nil, count: plan.actions.count)
+        let cond = NSCondition()
         let readyGroup = DispatchGroup()
+        // Always wait for in-flight producers before returning so `archive` / `loader`
+        // cannot be unmapped while background threads are still reading them.
+        defer { readyGroup.wait() }
         var nextToPrepare = 0
         var nextToWrite = 0
         while nextToWrite < plan.actions.count {
             while nextToPrepare < plan.actions.count
                 && nextToPrepare < nextToWrite + parallelWindow {
                 readyGroup.enter()
-                prepared.append(nil)
                 let index = nextToPrepare
                 let action = plan.actions[index]
                 DispatchQueue.global(qos: .userInitiated).async {
                     let result = autoreleasepool { prepare(action: action, loader: loader) }
-                    lock.lock()
+                    cond.lock()
                     prepared[index] = result
-                    lock.unlock()
+                    cond.broadcast()
+                    cond.unlock()
                     readyGroup.leave()
                 }
                 nextToPrepare += 1
             }
-            // Wait only for the next action in order; readyGroup counts down per
-            // completed producer, so use a per-slot semaphore-like wait: spin on
-            // the locked slot with a short deadline instead of a global group wait
-            // (which would block on later, still-running producers).
-            let deadline = Date().addingTimeInterval(60)
-            while true {
-                lock.lock()
-                let entry = prepared[nextToWrite] ?? nil
-                lock.unlock()
-                if entry != nil { break }
-                if Date() > deadline {
-                    throw BEN3PackFile.PackError.packFailed("Parallel preparation timed out for action \(nextToWrite)")
-                }
-                Thread.sleep(forTimeInterval: 0.001)
+            cond.lock()
+            while prepared[nextToWrite] == nil {
+                cond.wait()
             }
-            guard let entry = prepared[nextToWrite] else {
-                throw BEN3PackFile.PackError.packFailed("Parallel preparation produced no result for action \(nextToWrite)")
-            }
+            let entry = prepared[nextToWrite]!
+            prepared[nextToWrite] = nil
+            cond.unlock()
             if let error = entry.error {
                 throw error
             }
             try entry.value.write(to: &writer)
-            prepared[nextToWrite] = nil
             nextToWrite += 1
         }
-        readyGroup.wait()
 
         let (totalBytes, contentSHA256Hex, tensorCount) = try writer.finalize(
             format: format,

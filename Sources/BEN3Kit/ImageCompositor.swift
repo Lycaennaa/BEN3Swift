@@ -125,7 +125,10 @@ public enum ImageCompositor {
                 )
                 return vImageScale_Planar8(&src, &dst, nil, vImage_Flags(kvImageHighQualityResampling))
             }
-            guard err == kvImageNoError else { throw CompositorError.resizeFailed(err) }
+            guard err == kvImageNoError else {
+                free(dstBase)
+                throw CompositorError.resizeFailed(err)
+            }
             return Data(bytesNoCopy: UnsafeMutableRawPointer(dstBase), count: dstCount, deallocator: .free)
         }
         var output = Data(count: dstCount)

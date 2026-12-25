@@ -271,9 +271,11 @@ public enum ImagePreprocessor {
         // Uninitialized allocation for large buffers: both the vImage path and the
         // CGContext fallback write every byte before returning (see decode below).
         // Falls back to zero-filled Data when malloc fails or the buffer is small.
-        var rgba = Data(count: byteCount)
+        var rgba: Data
         if byteCount >= 65_536, let ptr = malloc(byteCount) {
             rgba = Data(bytesNoCopy: ptr, count: byteCount, deallocator: .free)
+        } else {
+            rgba = Data(count: byteCount)
         }
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let decoded = withExtendedLifetime(colorSpace) {

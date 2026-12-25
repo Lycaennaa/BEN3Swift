@@ -155,23 +155,25 @@ enum FastPNGCodec {
             var adler: UInt32 = 0
             var rawBytes = 0
         }
-        let results = UnsafeMutablePointer<StripeResult>.allocate(capacity: stripeCount)
-        defer { results.deallocate() }
+        var results = [StripeResult](repeating: StripeResult(), count: stripeCount)
         let rowsPerStripe = height / stripeCount
-        DispatchQueue.concurrentPerform(iterations: stripeCount) { idx in
-            let yStart = idx * rowsPerStripe
-            let yEnd = (idx + 1 < stripeCount) ? (idx + 1) * rowsPerStripe : height
-            do {
-                let (data, adler) = try deflateStripe(
-                    pixels: pixels, width: width, yStart: yStart, yEnd: yEnd,
-                    inBpp: inBpp, outBpp: outBpp, level: level
-                )
-                results.advanced(by: idx).initialize(to: StripeResult(
-                    ok: true, data: data, adler: adler,
-                    rawBytes: (yEnd - yStart) * rowStride
-                ))
-            } catch {
-                results.advanced(by: idx).initialize(to: StripeResult())
+        results.withUnsafeMutableBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            DispatchQueue.concurrentPerform(iterations: stripeCount) { idx in
+                let yStart = idx * rowsPerStripe
+                let yEnd = (idx + 1 < stripeCount) ? (idx + 1) * rowsPerStripe : height
+                do {
+                    let (data, adler) = try deflateStripe(
+                        pixels: pixels, width: width, yStart: yStart, yEnd: yEnd,
+                        inBpp: inBpp, outBpp: outBpp, level: level
+                    )
+                    base[idx] = StripeResult(
+                        ok: true, data: data, adler: adler,
+                        rawBytes: (yEnd - yStart) * rowStride
+                    )
+                } catch {
+                    base[idx] = StripeResult()
+                }
             }
         }
         var totalCompressed = 0
@@ -234,8 +236,8 @@ enum FastPNGCodec {
         guard outCapacity > 0, let outPtr = malloc(outCapacity) else {
             throw CodecError.compressionFailed
         }
-        // NOTE: outPtr ownership transfers to the returned Data
-        // (bytesNoCopy with .free deallocator) below; do NOT free here.
+        var transferred = false
+        defer { if !transferred { free(outPtr) } }
         let outBound = outPtr.assumingMemoryBound(to: UInt8.self)
         // Every stripe ends with Z_SYNC_FLUSH, never Z_FINISH:
         // deflate() with Z_FINISH and avail_in == 0 returns
@@ -253,6 +255,7 @@ enum FastPNGCodec {
         strm.avail_in = UInt32(filteredSize)
         while strm.avail_in > 0 {
             let chunk = min(chunkSize, outCapacity - produced)
+            guard chunk > 0 else { throw CodecError.compressionFailed }
             strm.next_out = outBound.advanced(by: produced)
             strm.avail_out = UInt32(chunk)
             guard deflate(&strm, Z_NO_FLUSH) == Z_OK else {
@@ -267,7 +270,7 @@ enum FastPNGCodec {
         while true {
             let before = produced
             let chunk = min(chunkSize, outCapacity - produced)
-            guard chunk > 0 else { break }
+            guard chunk > 0 else { throw CodecError.compressionFailed }
             strm.next_out = outBound.advanced(by: produced)
             strm.avail_out = UInt32(chunk)
             let ret = deflate(&strm, Z_SYNC_FLUSH)
@@ -281,6 +284,7 @@ enum FastPNGCodec {
             throw CodecError.compressionFailed
         }
         // Take ownership of the malloc'd output buffer.
+        transferred = true
         return (Data(bytesNoCopy: UnsafeMutableRawPointer(outBound), count: produced, deallocator: .free), adler)
     }
 

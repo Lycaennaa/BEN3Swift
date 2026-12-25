@@ -68,44 +68,45 @@ enum BackgroundContamination {
         let t = policy.foregroundThreshold
         let n = width * height
         var out = mask
-        // Bind every input to a raw pointer once; the `Data` values stay
-        // alive in this scope for the whole call, so the pointers are
-        // stable. All hot loops below (and the helpers they call) work
-        // on these pointers instead of re-subscripting `Data`.
-        var maskPtr: UnsafePointer<UInt8>?
-        mask.withUnsafeBytes { maskPtr = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
-        var sourcePtr: UnsafePointer<UInt8>?
-        source.withUnsafeBytes { sourcePtr = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
-        var neighborMaskPtr: UnsafePointer<UInt8>?
-        if let neighborMask, neighborMask.count == n {
-            neighborMask.withUnsafeBytes { neighborMaskPtr = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
-        }
-        var neighborSourcePtr: UnsafePointer<UInt8>?
-        if let neighborSource, neighborSource.count >= n * 4 {
-            neighborSource.withUnsafeBytes { neighborSourcePtr = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
-        }
-        // Bound whenever present (matching the original helpers, which
-        // checked presence only); validity flags gate actual use.
-        var prevMaskPtr: UnsafePointer<UInt8>?
-        if let prevMask {
-            prevMask.withUnsafeBytes { prevMaskPtr = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
-        }
-        var prevSourcePtr: UnsafePointer<UInt8>?
-        if let prevSource {
-            prevSource.withUnsafeBytes { prevSourcePtr = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
-        }
         let prevSourceValid = prevSource.map { $0.count >= n * 4 } ?? false
-        var candidatePtrs: [UnsafePointer<UInt8>] = []
-        candidatePtrs.reserveCapacity(candidates.count)
-        for c in candidates {
-            var p: UnsafePointer<UInt8>?
-            c.withUnsafeBytes { p = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
-            guard let p else { return mask }
-            candidatePtrs.append(p)
+        let validNeighborMask = (neighborMask?.count == n) ? neighborMask : nil
+        let validNeighborSource = (neighborSource != nil && neighborSource!.count >= n * 4) ? neighborSource : nil
+        func withOptBytes(_ data: Data?, _ body: (UnsafePointer<UInt8>?) -> Void) {
+            if let data {
+                data.withUnsafeBytes { raw in
+                    body(raw.baseAddress?.assumingMemoryBound(to: UInt8.self))
+                }
+            } else {
+                body(nil)
+            }
         }
-        out.withUnsafeMutableBytes { outRaw in
-            guard let outPtr = outRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                  let maskPtr, let sourcePtr else { return }
+        func withCandidatePointers(_ items: [Data], _ body: ([UnsafePointer<UInt8>]) -> Void) {
+            var ptrs: [UnsafePointer<UInt8>] = []
+            ptrs.reserveCapacity(items.count)
+            func bind(_ idx: Int) {
+                if idx == items.count { body(ptrs); return }
+                items[idx].withUnsafeBytes { raw in
+                    guard let p = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                    ptrs.append(p)
+                    bind(idx + 1)
+                    ptrs.removeLast()
+                }
+            }
+            bind(0)
+        }
+        // Scope every raw pointer strictly inside its `withUnsafeBytes` closure
+        // so inline/small `Data` buffers are never accessed out of scope.
+        mask.withUnsafeBytes { maskRaw in
+            source.withUnsafeBytes { sourceRaw in
+                withOptBytes(validNeighborMask) { neighborMaskPtr in
+                    withOptBytes(validNeighborSource) { neighborSourcePtr in
+                        withOptBytes(prevMask) { prevMaskPtr in
+                            withOptBytes(prevSource) { prevSourcePtr in
+                                withCandidatePointers(candidates) { candidatePtrs in
+                                    out.withUnsafeMutableBytes { outRaw in
+                                        guard let outPtr = outRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                                              let maskPtr = maskRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                                              let sourcePtr = sourceRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
             // Fringe suppression: where the heads disagree on foreground,
             // cap the mask at the tightest head — but only for evidence-
             // backed pixels: persistent in the neighbour (its tightest
@@ -298,6 +299,13 @@ enum BackgroundContamination {
             // gap (paw, ear, ring) — cleanup cut it, not the subject.
             // Runs last so it also repairs one-frame glitch cuts.
             restoreInteriorHoles(out: outPtr, input: maskPtr, width: width, height: height)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         return out
     }
@@ -707,11 +715,13 @@ enum BackgroundContamination {
     /// true cost is <= budget, and `> budget` for the rest.
     static func geodesicSupportCost(_ mask: Data, floor: Int,
                                            width: Int, height: Int, budget: Int) -> [Int32] {
-        var maskPtr: UnsafePointer<UInt8>?
-        mask.withUnsafeBytes { maskPtr = $0.baseAddress?.assumingMemoryBound(to: UInt8.self) }
-        guard let maskPtr else { return [Int32](repeating: Int32.max, count: width * height) }
-        return geodesicSupportCost(maskPtr, count: width * height, floor: floor,
-                                   width: width, height: height, budget: budget)
+        mask.withUnsafeBytes { raw in
+            guard let maskPtr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return [Int32](repeating: Int32.max, count: width * height)
+            }
+            return geodesicSupportCost(maskPtr, count: width * height, floor: floor,
+                                       width: width, height: height, budget: budget)
+        }
     }
 
     /// Pointer form of `geodesicSupportCost` for internal callers that
@@ -723,17 +733,12 @@ enum BackgroundContamination {
         // Linked-list buckets: next[i] is the next pixel in the same bucket.
         var next = [Int32](repeating: -1, count: n)
         var heads = [Int32](repeating: -1, count: Int(budget) + 2)
-        // `dist` / `next` / `heads` are never resized below, so these
-        // pointers stay valid; the Dial sweep runs entirely on them.
-        var distPtr: UnsafeMutablePointer<Int32>?
-        dist.withUnsafeMutableBufferPointer { distPtr = $0.baseAddress }
-        var nextPtr: UnsafeMutablePointer<Int32>?
-        next.withUnsafeMutableBufferPointer { nextPtr = $0.baseAddress }
-        var headsPtr: UnsafeMutablePointer<Int32>?
-        heads.withUnsafeMutableBufferPointer { headsPtr = $0.baseAddress }
-        guard let distPtr, let nextPtr, let headsPtr else {
-            return [Int32](repeating: Int32.max, count: n)
-        }
+        dist.withUnsafeMutableBufferPointer { distBuf in
+            next.withUnsafeMutableBufferPointer { nextBuf in
+                heads.withUnsafeMutableBufferPointer { headsBuf in
+                    guard let distPtr = distBuf.baseAddress,
+                          let nextPtr = nextBuf.baseAddress,
+                          let headsPtr = headsBuf.baseAddress else { return }
         for y in 0..<height {
             for x in 0..<width {
                 let i = y * width + x
@@ -794,6 +799,9 @@ enum BackgroundContamination {
                 i = nextInBucket
             }
             currentBucket += 1
+        }
+                }
+            }
         }
         return dist
     }
