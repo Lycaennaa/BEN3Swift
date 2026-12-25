@@ -419,7 +419,6 @@ final class DPTDecoder {
                 try self.encodeTexRelu(cb: cb, src: tB, dst: tA)
                 try self.encodeConv(cb: cb, conv: rcu1C1, src: tA, dst: tC)
                 try self.encodeConv(cb: cb, conv: rcu1C2, src: tC, dst: tA)
-                try self.encodeTexAdd(cb: cb, a: tB, b: tA, dst: tC)
                 // Fused skip: tC = (tB + tA) + bilinear2x(path3At64, offset) ; tA = relu(tC)
                 try self.encodeRCUSkipBilinearRelu(
                     cb: cb, a: tB, b: tA, coarse: path3At64,
@@ -456,6 +455,9 @@ final class DPTDecoder {
         let h256 = h64 * 4
         let maskSize = BEN3ModelSpec.inputSize * BEN3ModelSpec.inputSize
 
+        // Fine convs only; Tail convs are built after classification (below) so
+        // one-shot (`convCacheEnabled == false`) frames never hold both sets
+        // at once, and only the needed candidate head is built.
         let (proj0, proj0Owned) = try preparer.makeConv(weightName: "seg_head.projects.0.weight", biasName: "seg_head.projects.0.bias")
         let (resize0, resize0Owned) = try preparer.makeResizePixelShuffleConv(weightName: "seg_head.resize_layers.0.weight", stride: 4)
         let resize0Bias = try preparer.makeFloatBuffer(name: "seg_head.resize_layers.0.bias", expected: 256)
@@ -465,29 +467,6 @@ final class DPTDecoder {
         let (rcu2C1, rcu2C1Owned) = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet1.resConfUnit2.conv1", applyRelu: true)
         let (rcu2C2, rcu2C2Owned) = try preparer.makeFoldedConv(prefix: "seg_head.scratch.refinenet1.resConfUnit2.conv2", applyRelu: false)
         let (outConv1, outConv1Owned) = try preparer.makeConv(weightName: "seg_head.scratch.refinenet1.out_conv.weight", biasName: "seg_head.scratch.refinenet1.out_conv.bias")
-        let (tailConv1, tailConv1Owned) = try preparer.makeConv(weightName: "seg_head.mask_head.output_conv1.weight", biasName: "seg_head.mask_head.output_conv1.bias")
-        let (tailUp0, tailUp0Owned) = try preparer.makeUpsample3x3Conv(weightName: "seg_head.mask_head.upsample_2x.0.weight")
-        let tailUp0Bias = try preparer.makeFloatBuffer(name: "seg_head.mask_head.upsample_2x.0.bias", expected: 64)
-        let (tailUp2, tailUp2Owned) = try preparer.makeConv(weightName: "seg_head.mask_head.upsample_2x.2.weight", biasName: "seg_head.mask_head.upsample_2x.2.bias", applyRelu: true)
-
-        var head0Convs: [(conv: DPTWeightPreparer.PreparedConv, owned: Bool)] = []
-        var head2Weights: [[Float]] = []
-        var head2Biases: [Float] = []
-        for h in 0..<BEN3ModelSpec.candidateMaskCount {
-            head0Convs.append(try preparer.makeConv(
-                weightName: "seg_head.mask_head.mask_heads.\(h).0.weight",
-                biasName: "seg_head.mask_head.mask_heads.\(h).0.bias",
-                applyRelu: true
-            ))
-            head2Weights.append(try preparer.readFloatVector(name: "seg_head.mask_head.mask_heads.\(h).2.weight", expected: 32))
-            head2Biases.append(try preparer.readFloatVector(name: "seg_head.mask_head.mask_heads.\(h).2.bias", expected: 1)[0])
-        }
-        defer {
-            preparer.release(proj0, owned: proj0Owned); preparer.release(resize0, owned: resize0Owned); MetalRuntime.purgeBufferIfStandalone(resize0Bias)
-            preparer.release(layer1Rn, owned: layer1RnOwned); preparer.release(rcu1C1, owned: rcu1C1Owned); preparer.release(rcu1C2, owned: rcu1C2Owned); preparer.release(rcu2C1, owned: rcu2C1Owned); preparer.release(rcu2C2, owned: rcu2C2Owned); preparer.release(outConv1, owned: outConv1Owned)
-            preparer.release(tailConv1, owned: tailConv1Owned); preparer.release(tailUp0, owned: tailUp0Owned); MetalRuntime.purgeBufferIfStandalone(tailUp0Bias); preparer.release(tailUp2, owned: tailUp2Owned)
-            for hc in head0Convs { preparer.release(hc.conv, owned: hc.owned) }
-        }
 
         // Determine the heads to compute up front when the override is known.
         let knownHeads: [Int]?
@@ -508,69 +487,85 @@ final class DPTDecoder {
         let sumBuf = try runtime.makeSharedBuffer(byteLength: finePlans.count * 256 * MemoryLayout<Float>.size)
         defer { MetalRuntime.purgeBufferIfStandalone(sumBuf) }
 
-        // ---- Fine: all strips in ONE command buffer into a full path1 ----
         let path1 = try runtime.makeTextureImage(width: 256, height: 256, channels: 256)
         defer { MetalRuntime.purgeTextureIfStandalone(path1.texture) }
-        let tF0 = try runtime.makeTextureImage(width: 64, height: h64, channels: 768)
-        let tP0 = try runtime.makeTextureImage(width: 64, height: h64, channels: 256)
-        let tPsIn = try runtime.makeTextureImage(width: 64, height: h64, channels: 4096)
-        let tA = try runtime.makeTextureImage(width: 256, height: h256, channels: 256)
-        let tB = try runtime.makeTextureImage(width: 256, height: h256, channels: 256)
-        let tC = try runtime.makeTextureImage(width: 256, height: h256, channels: 256)
-        defer {
-            MetalRuntime.purgeTextureIfStandalone(tF0.texture)
-            MetalRuntime.purgeTextureIfStandalone(tP0.texture)
-            MetalRuntime.purgeTextureIfStandalone(tPsIn.texture)
-            MetalRuntime.purgeTextureIfStandalone(tA.texture)
-            MetalRuntime.purgeTextureIfStandalone(tB.texture)
-            MetalRuntime.purgeTextureIfStandalone(tC.texture)
-        }
-        try executeSync { cb in
-            for plan in finePlans {
-                try self.encodeTokensToTex(cb: cb, feature: feature0, startRow64: plan.inputStartRow64, dst: tF0, height: h64)
-                try self.encodeConv(cb: cb, conv: proj0, src: tF0, dst: tP0)
-                try self.encodeConv(cb: cb, conv: resize0, src: tP0, dst: tPsIn)
-                try self.encodePixelShuffleBias(cb: cb, src: tPsIn, dst: tA, biasBuf: resize0Bias, scale: 4, applyRelu: false)
-                try self.encodeConv(cb: cb, conv: layer1Rn, src: tA, dst: tB)
-                try self.encodeTexRelu(cb: cb, src: tB, dst: tA)
-                try self.encodeConv(cb: cb, conv: rcu1C1, src: tA, dst: tC)
-                try self.encodeConv(cb: cb, conv: rcu1C2, src: tC, dst: tA)
-                try self.encodeTexAdd(cb: cb, a: tB, b: tA, dst: tC)
-                // Fused skip: tC = (tB + tA) + bilinear2x(path2At128, offset);
-                // tA = relu(tC). path2At128 rows are inputStartRow64*2..+h64*2.
-                try self.encodeRCUSkipBilinearRelu(
-                    cb: cb, a: tB, b: tA, coarse: path2At128,
-                    coarseRowOffset: plan.inputStartRow64 * 2,
-                    dstSkip: tC, dstRelu: tA)
-                try self.encodeConv(cb: cb, conv: rcu2C1, src: tA, dst: tB)
-                try self.encodeConv(cb: cb, conv: rcu2C2, src: tB, dst: tA)
-                try self.encodeTexAdd(cb: cb, a: tC, b: tA, dst: tC)
-                try self.encodeConv(cb: cb, conv: outConv1, src: tC, dst: tA)
-                try self.encodeTexCopyRows(
-                    cb: cb, src: tA, dst: path1,
-                    srcStartRow: plan.validOutputStartRow256, dstStartRow: plan.globalOutputStartRow256,
-                    rowCount: plan.validOutputHeight256)
+        // ---- Fine: strips into a full path1, in batches of 2 command buffers
+        // so MPS's temporary heap retires per batch instead of accumulating
+        // across all 8 strips. The strip textures live inside this pool, so
+        // they are purged before the Tail allocates its own textures.
+        // Masked channel sums are encoded in-loop (right after outConv1,
+        // while tA still holds the strip) and skipped entirely when the
+        // head is already known.
+        try autoreleasepool {
+            let tF0 = try runtime.makeTextureImage(width: 64, height: h64, channels: 768)
+            let tP0 = try runtime.makeTextureImage(width: 64, height: h64, channels: 256)
+            let tPsIn = try runtime.makeTextureImage(width: 64, height: h64, channels: 4096)
+            let tA = try runtime.makeTextureImage(width: 256, height: h256, channels: 256)
+            let tB = try runtime.makeTextureImage(width: 256, height: h256, channels: 256)
+            let tC = try runtime.makeTextureImage(width: 256, height: h256, channels: 256)
+            defer {
+                MetalRuntime.purgeTextureIfStandalone(tF0.texture)
+                MetalRuntime.purgeTextureIfStandalone(tP0.texture)
+                MetalRuntime.purgeTextureIfStandalone(tPsIn.texture)
+                MetalRuntime.purgeTextureIfStandalone(tA.texture)
+                MetalRuntime.purgeTextureIfStandalone(tB.texture)
+                MetalRuntime.purgeTextureIfStandalone(tC.texture)
             }
-        }
-        // Fine strips are assembled into the full path1 above; sums are
-        // computed in a second pass over the completed path1.
-        try executeSync { cb in
-            for (stripIdx, plan) in finePlans.enumerated() {
-                try self.encodeMaskedChannelSum(
-                    cb: cb, src: path1, outSum: sumBuf,
-                    validStart: plan.globalOutputStartRow256,
-                    validEnd: plan.globalOutputStartRow256 + plan.validOutputHeight256,
-                    outOffset: stripIdx * 256)
+            var stripIdx = 0
+            while stripIdx < finePlans.count {
+                let batchEnd = min(stripIdx + 2, finePlans.count)
+                let cb = runtime.makeMPSCommandBuffer()
+                for plan in finePlans[stripIdx..<batchEnd] {
+                    try self.encodeTokensToTex(cb: cb, feature: feature0, startRow64: plan.inputStartRow64, dst: tF0, height: h64)
+                    try self.encodeConv(cb: cb, conv: proj0, src: tF0, dst: tP0)
+                    try self.encodeConv(cb: cb, conv: resize0, src: tP0, dst: tPsIn)
+                    try self.encodePixelShuffleBias(cb: cb, src: tPsIn, dst: tA, biasBuf: resize0Bias, scale: 4, applyRelu: false)
+                    try self.encodeConv(cb: cb, conv: layer1Rn, src: tA, dst: tB)
+                    try self.encodeTexRelu(cb: cb, src: tB, dst: tA)
+                    try self.encodeConv(cb: cb, conv: rcu1C1, src: tA, dst: tC)
+                    try self.encodeConv(cb: cb, conv: rcu1C2, src: tC, dst: tA)
+                    // Fused skip: tC = (tB + tA) + bilinear2x(path2At128, offset);
+                    // tA = relu(tC). path2At128 rows are inputStartRow64*2..+h64*2.
+                    try self.encodeRCUSkipBilinearRelu(
+                        cb: cb, a: tB, b: tA, coarse: path2At128,
+                        coarseRowOffset: plan.inputStartRow64 * 2,
+                        dstSkip: tC, dstRelu: tA)
+                    try self.encodeConv(cb: cb, conv: rcu2C1, src: tA, dst: tB)
+                    try self.encodeConv(cb: cb, conv: rcu2C2, src: tB, dst: tA)
+                    try self.encodeTexAdd(cb: cb, a: tC, b: tA, dst: tC)
+                    try self.encodeConv(cb: cb, conv: outConv1, src: tC, dst: tA)
+                    if knownHeads == nil {
+                        try self.encodeMaskedChannelSum(
+                            cb: cb, src: tA, outSum: sumBuf,
+                            validStart: plan.validOutputStartRow256,
+                            validEnd: plan.validOutputStartRow256 + plan.validOutputHeight256,
+                            outOffset: stripIdx * 256)
+                    }
+                    try self.encodeTexCopyRows(
+                        cb: cb, src: tA, dst: path1,
+                        srcStartRow: plan.validOutputStartRow256, dstStartRow: plan.globalOutputStartRow256,
+                        rowCount: plan.validOutputHeight256)
+                    stripIdx += 1
+                }
+                cb.commit()
+                if batchEnd == finePlans.count {
+                    cb.waitUntilCompleted()
+                    if let error = cb.error {
+                        throw MetalRuntime.RuntimeError.gpuExecutionFailed(error.localizedDescription)
+                    }
+                }
             }
-        }
-        let sumPtr = sumBuf.contents().assumingMemoryBound(to: Float.self)
-        var accumSum = [Double](repeating: 0, count: 256)
-        for stripIdx in 0..<finePlans.count {
-            for c in 0..<256 { accumSum[c] += Double(sumPtr[stripIdx * 256 + c]) }
         }
         let selectedHeadIndex: Int
         if let knownHeads { selectedHeadIndex = knownHeads[0] }
         else {
+            // Only reached when the classifier must decide: the Fine loop
+            // encoded every strip's channel sums into sumBuf.
+            let sumPtr = sumBuf.contents().assumingMemoryBound(to: Float.self)
+            var accumSum = [Double](repeating: 0, count: 256)
+            for stripIdx in 0..<finePlans.count {
+                for c in 0..<256 { accumSum[c] += Double(sumPtr[stripIdx * 256 + c]) }
+            }
             let invArea = 1.0 / Double(256 * 256)
             let pooled = accumSum.map { Float($0 * invArea) }
             selectedHeadIndex = try runClassifierHeadCPU(pooled: pooled)
@@ -578,8 +573,50 @@ final class DPTDecoder {
         let tailHeads = knownHeads ?? (singleMaskOnly ? [selectedHeadIndex] : Array(0..<BEN3ModelSpec.candidateMaskCount))
         // When the classifier decided, the output buffer was allocated for a
         // single head at index 0; map head -> output slot via tailHeads order.
+        // Build only the Tail convs for the heads actually computed, and
+        // release Fine convs first when they are not cached.
+        let (tailConv1, tailConv1Owned) = try preparer.makeConv(weightName: "seg_head.mask_head.output_conv1.weight", biasName: "seg_head.mask_head.output_conv1.bias")
+        let (tailUp0, tailUp0Owned) = try preparer.makeUpsample3x3Conv(weightName: "seg_head.mask_head.upsample_2x.0.weight")
+        let tailUp0Bias = try preparer.makeFloatBuffer(name: "seg_head.mask_head.upsample_2x.0.bias", expected: 64)
+        let (tailUp2, tailUp2Owned) = try preparer.makeConv(weightName: "seg_head.mask_head.upsample_2x.2.weight", biasName: "seg_head.mask_head.upsample_2x.2.bias", applyRelu: true)
+        defer {
+            preparer.release(tailConv1, owned: tailConv1Owned)
+            preparer.release(tailUp0, owned: tailUp0Owned)
+            MetalRuntime.purgeBufferIfStandalone(tailUp0Bias)
+            preparer.release(tailUp2, owned: tailUp2Owned)
+        }
+        var head0Convs: [(conv: DPTWeightPreparer.PreparedConv, owned: Bool)] = []
+        var head2Weights: [[Float]] = []
+        var head2Biases: [Float] = []
+        for head in tailHeads {
+            head0Convs.append(try preparer.makeConv(
+                weightName: "seg_head.mask_head.mask_heads.\(head).0.weight",
+                biasName: "seg_head.mask_head.mask_heads.\(head).0.bias",
+                applyRelu: true
+            ))
+            head2Weights.append(try preparer.readFloatVector(name: "seg_head.mask_head.mask_heads.\(head).2.weight", expected: 32))
+            head2Biases.append(try preparer.readFloatVector(name: "seg_head.mask_head.mask_heads.\(head).2.bias", expected: 1)[0])
+        }
+        defer {
+            for hc in head0Convs { preparer.release(hc.conv, owned: hc.owned) }
+        }
+        if !preparer.cacheEnabled {
+            preparer.release(proj0, owned: proj0Owned)
+            preparer.release(resize0, owned: resize0Owned)
+            MetalRuntime.purgeBufferIfStandalone(resize0Bias)
+            preparer.release(layer1Rn, owned: layer1RnOwned)
+            preparer.release(rcu1C1, owned: rcu1C1Owned)
+            preparer.release(rcu1C2, owned: rcu1C2Owned)
+            preparer.release(rcu2C1, owned: rcu2C1Owned)
+            preparer.release(rcu2C2, owned: rcu2C2Owned)
+            preparer.release(outConv1, owned: outConv1Owned)
+        }
+        // When the classifier decided, the output buffer was allocated for a
+        // single head at index 0; map head -> output slot via tailHeads order.
 
-        // ---- Tail: all fine strips x 2 sub-strips in ONE command buffer ----
+        // ---- Tail: fine strips x 2 sub-strips, batched 2 sub-strips per
+        // command buffer (see Fine above). head0Convs / head2Weights /
+        // head2Biases are indexed by slot into tailHeads.
         let subCount = 2
         let (subH256, _) = Self.makeTailSubStripPlans(finePlan: finePlans[0], fineHeight256: h256, subCount: subCount)
         let subH512 = subH256 * 2
@@ -596,29 +633,44 @@ final class DPTDecoder {
             MetalRuntime.purgeTextureIfStandalone(tU2.texture)
             MetalRuntime.purgeTextureIfStandalone(tH0.texture)
         }
-        try executeSync { cb in
-            for finePlan in finePlans {
+        var unitIdx = 0
+        let totalUnits = finePlans.count * subCount
+        while unitIdx < totalUnits {
+            let batchEnd = min(unitIdx + 2, totalUnits)
+            let cb = runtime.makeMPSCommandBuffer()
+            for unit in unitIdx..<batchEnd {
+                let finePlan = finePlans[unit / subCount]
                 let (_, subPlans) = Self.makeTailSubStripPlans(finePlan: finePlan, fineHeight256: h256, subCount: subCount)
-                for subPlan in subPlans {
-                    try self.encodeBilinear2x(cb: cb, src: path1, dst: t512A, srcRowOffset: finePlan.inputStartRow64 * 4 + subPlan.localInputStartRow256, srcHeight: subH256)
-                    try self.encodeConv(cb: cb, conv: tailConv1, src: t512A, dst: tC1)
-                    try self.encodeConv(cb: cb, conv: tailUp0, src: tC1, dst: t512A)
-                    try self.encodePixelShuffleBias(cb: cb, src: t512A, dst: tPs, biasBuf: tailUp0Bias, scale: 2, applyRelu: true)
-                    try self.encodeConv(cb: cb, conv: tailUp2, src: tPs, dst: tU2)
-                    for (slot, head) in tailHeads.enumerated() {
-                        try self.encodeConv(cb: cb, conv: head0Convs[head].conv, src: tU2, dst: tH0)
-                        try self.encodeHead1x1SigmoidU8(
-                            cb: cb, src: tH0, dst: outBuf,
-                            dstOffset: slot * maskSize + subPlan.globalOutputStartRow1024 * BEN3ModelSpec.inputSize,
-                            weights32: head2Weights[head], bias: head2Biases[head],
-                            validStart: subPlan.validOutputStartRow1024,
-                            validHeight: subPlan.validOutputHeight1024)
-                    }
+                let subPlan = subPlans[unit % subCount]
+                try self.encodeBilinear2x(cb: cb, src: path1, dst: t512A, srcRowOffset: finePlan.inputStartRow64 * 4 + subPlan.localInputStartRow256, srcHeight: subH256)
+                try self.encodeConv(cb: cb, conv: tailConv1, src: t512A, dst: tC1)
+                try self.encodeConv(cb: cb, conv: tailUp0, src: tC1, dst: t512A)
+                try self.encodePixelShuffleBias(cb: cb, src: t512A, dst: tPs, biasBuf: tailUp0Bias, scale: 2, applyRelu: true)
+                try self.encodeConv(cb: cb, conv: tailUp2, src: tPs, dst: tU2)
+                for slot in tailHeads.indices {
+                    try self.encodeConv(cb: cb, conv: head0Convs[slot].conv, src: tU2, dst: tH0)
+                    try self.encodeHead1x1SigmoidU8(
+                        cb: cb, src: tH0, dst: outBuf,
+                        dstOffset: slot * maskSize + subPlan.globalOutputStartRow1024 * BEN3ModelSpec.inputSize,
+                        weights32: head2Weights[slot], bias: head2Biases[slot],
+                        validStart: subPlan.validOutputStartRow1024,
+                        validHeight: subPlan.validOutputHeight1024)
+                }
+                unitIdx += 1
+            }
+            cb.commit()
+            if batchEnd == totalUnits {
+                cb.waitUntilCompleted()
+                if let error = cb.error {
+                    throw MetalRuntime.RuntimeError.gpuExecutionFailed(error.localizedDescription)
                 }
             }
         }
-        // Copy the output buffer into Data masks.
-        var candidateMasks = (0..<BEN3ModelSpec.candidateMaskCount).map { _ in Data(count: maskSize) }
+        var candidateMasks: [Data] = []
+        candidateMasks.reserveCapacity(BEN3ModelSpec.candidateMaskCount)
+        for head in 0..<BEN3ModelSpec.candidateMaskCount {
+            candidateMasks.append(tailHeads.contains(head) ? Data(count: maskSize) : Data())
+        }
         let outPtr = outBuf.contents()
         UnsafeRawBufferPointer(start: outPtr, count: outBuf.length).withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
