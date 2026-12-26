@@ -20,8 +20,8 @@ Release executable: `.build/release/ben3-native`
 
 No Python, Core ML, ONNX, or ggml toolchain is required. `BEN3Kit` runs directly from either:
 - **Native `.ben3` weight packs** (`BEN3PACK` v1, 64-byte aligned, SHA-256 verified, pre-folded BatchNorm, pre-remapped ConvTranspose, OHWI DPT convs, dead tensors stripped):
-  - **`fp16` *(default)***: **230.5 MB** (`50.4%` smaller than `ben3.pth`), **100.00% bit-identical** (`RMSE = 0.000000`, `max = 0/255`) to runtime FP16, zero-copy `mmap` conv loading, lower peak RAM (**75.2 MB** vs 77.0 MB), and ~2× lower CPU usage.
-  - **`int8` *(optional)***: **123.9 MB** (`73.3%` smaller than `ben3.pth`), group-64 block-wise symmetric INT8 on encoder/pyramid weights with FP16 patch embedding and 1024×1024 mask tail (`cat-domestic.jpg`: `RMSE = 0.0061`, `p99 = 3/255`; `flying-bird.jpg`: `RMSE = 0.0153`, `p99 = 19/255`; **74.6 MB** peak RAM).
+  - **`fp16` *(default)***: **230.5 MB** (`50.4%` smaller than `ben3.pth`), zero-copy `mmap` weight loading (`RMSE = 0.00060` vs `ben3.pth` FP32 on `cat-domestic.jpg`), low RSS (**124.3 MB** max RSS on `infer`, **41.8 MB** on `encode`), and ~10× lower CPU load than `.pth`.
+  - **`int8` *(optional)***: **123.9 MB** (`73.3%` smaller than `ben3.pth`), group-64 block-wise symmetric INT8 on encoder/pyramid weights with GPU dequantization and FP16 patch embedding / 1024×1024 mask tail (`cat-domestic.jpg`: `RMSE = 0.0061`, `99.96%` fg agreement; `flying-bird.jpg`: `RMSE = 0.0154`, `99.71%` fg agreement; **86–91 MB** max RSS).
 - **Raw PyTorch `ben3.pth`** (`464.5 MB`, FP32 ZIP archive): required only for `--precision fp32` reference mode (or `--precision mixed`).
 
 ### `download-model`
@@ -40,7 +40,7 @@ Streams `ben3.pth` (`464,534,494` bytes) over HTTPS from Hugging Face (`PramaLLC
 
 ### `repack`
 
-Converts an existing local `ben3.pth` directly into a `.ben3` pack file in < 1.6 s (`fp16` default, or `--format int8` / `--int8`) without downloading:
+Converts an existing local `ben3.pth` directly into a `.ben3` pack file in parallel (~1.2 s for `fp16` default, ~3.5 s for `--format int8` / `--int8`) without downloading:
 
 ```sh
 .build/release/ben3-native repack [source.pth] [output.ben3] [--format fp16|int8] [--fp16|--int8] [--delete-source] [--force]
@@ -207,29 +207,32 @@ Initializes one warm `BEN3Engine` and serves newline-delimited JSON requests fro
 
 ## Precision Modes & Quality
 
-Measured on Apple M1 Pro (116.1M parameters):
+Measured on Apple M1 Pro (116.1M parameters, release build):
 
-| Model / Precision | Disk Size | Single-Frame Mask RAM | Wall Time | `cat-domestic.jpg` vs FP32 Baseline | Recommended Use |
-|---|---:|---:|---:|---|---|
-| **`ben3-fp16.ben3`** *(default)* | **230.5 MB** | **75.2 MB** | 1.45 s | `RMSE 0.000656`, `p99 1/255`, `98.93%` exact *(100.00% bit-identical to `pth fp16`)* | Default for all still/animated work (indistinguishable on 4K displays, half disk size & CPU load). |
-| **`ben3-int8.ben3`** *(group-64 INT8)* | **123.9 MB** | **74.6 MB** | 1.44 s | `RMSE 0.006140`, `p99 3/255`, `98.48%` within ±1 | Smallest footprint (`73.3%` smaller than `.pth`); slight softening possible on ambiguous backgrounds (`flying-bird`: `RMSE 0.0153`). |
-| `ben3.pth` (`fp16`) | 464.5 MB | 77.0 MB | 1.39–1.50 s | `RMSE 0.000656`, `p99 1/255`, `98.93%` exact | Direct PyTorch checkpoint without repacking. |
-| `ben3.pth` (`mixed`) | 464.5 MB | 132.4 MB | 1.66 s | `RMSE 0.000134`, `max 1/255`, `99.88%` exact | Near-FP32 accuracy with FP16 conv weights and FP32 activations. |
-| `ben3.pth` (`fp32`) | 464.5 MB | 157.4 MB | 2.73 s | `RMSE 0.000008`, `max 1/255`, `100.00%` exact | Mathematical reference parity (requires `ben3.pth`). |
-### Verified End-to-End Benchmarks (M1 Pro, Release `fp16`)
+| Model / Precision | Disk Size | Max RSS (`infer` cat) | Peak Footprint | Wall Time | `cat-domestic.jpg` vs FP32 (`ben3.pth`) | Recommended Use |
+|---|---:|---:|---:|---:|---|---|
+| **`ben3-fp16.ben3`** *(default)* | **230.5 MB** | **124.3 MB** | 228.1 MB | **0.86 s** | `RMSE 0.00060` (`0.15` gray levels) | Default for all still/animated work (indistinguishable on 4K displays, zero-copy mmap, lowest latency). |
+| **`ben3-int8.ben3`** *(group-64 INT8)* | **123.9 MB** | **95.6 MB** | 205.1 MB | **1.32–1.38 s** | `RMSE 0.00610` (`99.96%` fg agreement; `flying-bird`: `0.0154`) | Smallest disk & RSS footprint (`73.3%` smaller than `.pth`); slight softening possible on ambiguous backgrounds. |
+| `ben3.pth` (`mixed`) | 464.5 MB | 546.6 MB | 347.6 MB | 3.16 s | `RMSE 0.00013` | Near-FP32 accuracy with FP16 conv weights and FP32 activations (requires `ben3.pth`). |
+| `ben3.pth` (`fp32`) | 464.5 MB | 567.4 MB | 384.2 MB | 2.04 s | Reference | Mathematical reference parity (requires `ben3.pth`). |
 
-| Workload | Output | Peak Footprint | Wall Time |
-|---|---|---:|---:|
-| `encode` (`cat-domestic.jpg`) | 4 DINOv3 feature maps | **55.2 MB** | 0.71 s |
-| `infer` (`cat-domestic.jpg`) | `1024×1024` mask PNG | **77.2 MB** | 1.50 s |
-| `remove-bg` (`cat-domestic.jpg`) | `1280×960` RGBA PNG + decontam | **83.8 MB** | 1.43–1.85 s |
-| `remove-bg` (`flying-bird.jpg`) | `4111×2912` (12 MP) RGBA PNG + decontam | **205.8 MB** | 1.98 s |
-| `infer` (2-frame GIF) | 2× `1024×1024` mask GIF | **78.0 MB** | 2.83 s |
-| `infer` (20-frame GIF) | 20× `1024×1024` mask GIF | **88.4 MB** | 28.17 s (`1.41 s/f`) |
-| `remove-bg` (2-frame GIF → `.apng`) | 2× `256×256` RGBA APNG | **79.3 MB** | 2.81 s |
-| `remove-bg` (2-frame GIF → `.gif`) | 2× `256×256` transparent GIF | **77.6 MB** | 2.70 s |
-| `remove-bg` (2-frame GIF → `.mov`) | 2× `256×256` ProRes 4444 MOV | **82.0 MB** | 2.95 s |
-| `serve` (warm worker, 3 requests) | `1280×960` cutouts & mask | **126.8 MB** | **1.33–1.35 s/req** |
+### Verified End-to-End Benchmarks (M1 Pro, Release, `/usr/bin/time -l`)
+
+Measured with warm `MTLBinaryArchive` shader cache on Apple M1 Pro:
+
+| Workload | Output | Max RSS | Peak Footprint | Wall Time |
+|---|---|---:|---:|---:|
+| `encode` (`cat-domestic.jpg`, FP16) | 4 DINOv3 feature maps | **41.8 MB** | **76.4 MB** | **0.56 s** (`0.03 s` CPU) |
+| `infer` (`cat-domestic.jpg`, FP16) | `1024×1024` mask PNG | **124.3 MB** | **228.1 MB** | **0.86 s** (`0.07 s` CPU) |
+| `remove-bg` (`cat-domestic.jpg`, FP16) | `1280×960` RGBA PNG + decontam | **124.4 MB** | **239.5 MB** | **0.95 s** (`0.11 s` CPU) |
+| `remove-bg` (`flying-bird.jpg`, FP16) | `4111×2912` (12 MP) RGBA PNG + decontam | **207.6 MB** | **242.1 MB** | **1.37 s** (`0.57 s` CPU) |
+| `remove-bg` (`two-frame.gif` → `.apng`, FP16) | 2× `256×256` RGBA APNG | **160.2 MB** | **292.1 MB** | **1.55–1.83 s** (`0.07 s` CPU) |
+| `serve` (5 warm requests: 3× cat, 12 MP bird, GIF) | Cutouts & APNG | **332.7 MB** | **420.9 MB** | **cat `0.82–0.83 s` · bird `1.13 s` · GIF `1.80 s`** |
+| `remove-bg` (`cat-domestic.jpg`, INT8) | `1280×960` RGBA PNG + decontam | **86.1 MB** | **215.3 MB** | **1.32 s** (`0.13 s` CPU) |
+| `remove-bg` (`flying-bird.jpg`, INT8) | `4111×2912` (12 MP) RGBA PNG + decontam | **185.2 MB** | **230.9 MB** | **1.35 s** (`0.60 s` CPU) |
+| `repack` (`ben3.pth` → FP16 / INT8) | Byte-exact `.ben3` pack | ~500–516 MB | — | **1.16 s** (FP16) / **3.54 s** (INT8) |
+
+*CPU hot-path microbenchmarks (M1 Pro, release)*: 12 MP RGBA PNG encode (`FastPNGCodec`) `0.137 s` vs ImageIO `0.740 s` (`5.4×` faster, `1.16×` file size); `BackgroundContamination.clean` 1024² adversarial `~0.05 s` (was `3.7–4.9 s`); `BEN3MaskRefinementEditor.influences` 64-pt 1024² `~0.01 s` (was `0.36 s`).
 
 ---
 
