@@ -67,6 +67,7 @@ final class GuidanceTests: XCTestCase {
             candidates: candidates,
             guidance: BEN3Guidance(foregroundPoints: [BEN3GuidedPoint(x: 0.5, y: 0.5)]),
             fallback: 0)
+        XCTAssertEqual(candidates, before)
     }
 
     /// All heads identical at every guided point: no discriminating

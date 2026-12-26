@@ -78,7 +78,7 @@ final class BackgroundCleanupTests: XCTestCase {
     // the heads disagree.
     func testMovingSubjectIsNeverSuppressed() {
         var loose = Data(count: 256); loose[5 * 16 + 5] = 255
-        var tight = Data(count: 256)
+        let tight = Data(count: 256)
         let cleaned = BackgroundContamination.clean(
             mask: loose, candidates: [tight, loose, loose], neighborMask: loose,
             neighborSource: source(90), source: source(200), width: 16, height: 16)

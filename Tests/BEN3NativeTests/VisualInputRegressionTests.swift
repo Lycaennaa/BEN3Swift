@@ -146,7 +146,7 @@ final class VisualInputRegressionTests: BEN3TestCase {
     // MARK: - 1. Real-model quality & sanity
 
     func testRealSamplesProduceSaneMasks() throws {
-        let modelURL = try requireModel()
+        _ = try requireModel()
         let engine = try sharedEngine()
 
         for name in ["cat-domestic.jpg", "flying-bird.jpg"] {
@@ -173,7 +173,7 @@ final class VisualInputRegressionTests: BEN3TestCase {
     }
 
     func testEXIFVariantsProduceOrientedOutputDimensions() throws {
-        let modelURL = try requireModel()
+        _ = try requireModel()
         let engine = try sharedEngine()
         let source = try requireSample("cat-domestic.jpg")
 
@@ -199,7 +199,7 @@ final class VisualInputRegressionTests: BEN3TestCase {
     }
 
     func testGeometryVariantsProduceExactOutputDimensions() throws {
-        let modelURL = try requireModel()
+        _ = try requireModel()
         let engine = try sharedEngine()
         let source = try requireSample("cat-domestic.jpg")
         for (width, height) in [(1024, 1024), (320, 1280), (2048, 320),
@@ -225,7 +225,7 @@ final class VisualInputRegressionTests: BEN3TestCase {
     }
 
     func testProceduralScenesProduceFiniteNonDegenerateMasks() throws {
-        let modelURL = try requireModel()
+        _ = try requireModel()
         let engine = try sharedEngine()
         let scenes: [(String, (Data, Int, Int))] = [
             ("filaments", VisualFixtures.highContrastFilaments()),
@@ -253,7 +253,7 @@ final class VisualInputRegressionTests: BEN3TestCase {
     }
 
     func testStripSeamStressSceneHasNoStripSeams() throws {
-        let modelURL = try requireModel()
+        _ = try requireModel()
         let engine = try sharedEngine()
         let url = try writeScenePNG(VisualFixtures.stripSeamStress(), name: "strip-seam.png")
         let mask = try mask1024ViaEngine(engine, url)
@@ -262,7 +262,7 @@ final class VisualInputRegressionTests: BEN3TestCase {
     }
 
     func testTwoSubjectGuidanceRunsAndKeepsDurations() throws {
-        let modelURL = try requireModel()
+        _ = try requireModel()
         let engine = try sharedEngine()
         let url = try writeScenePNG(VisualFixtures.twoSubjectScene(), name: "two-subject.png")
         let session = try ImagePreprocessor.ImageSourceSession(path: url.path)
@@ -283,7 +283,7 @@ final class VisualInputRegressionTests: BEN3TestCase {
     // MARK: - 2. Cross-path parity (bit-for-bit)
 
     func testSingleMaskMatchesAllHeadsSelectedCandidate() throws {
-        let modelURL = try requireModel()
+        _ = try requireModel()
         let engine = try sharedEngine()
         let url = try requireSample("cat-domestic.jpg")
         let session = try ImagePreprocessor.ImageSourceSession(path: url.path)
@@ -322,7 +322,7 @@ final class VisualInputRegressionTests: BEN3TestCase {
     }
 
     func testFilePathAndInMemoryPathsMatchBitForBit() throws {
-        let modelURL = try requireModel()
+        _ = try requireModel()
         let engine = try sharedEngine()
         let catURL = try requireSample("cat-domestic.jpg")
         let gifURL = try requireSample("two-frame.gif")
@@ -376,7 +376,7 @@ final class VisualInputRegressionTests: BEN3TestCase {
     // MARK: - 3. Animated & cutout format matrix
 
     func testAnimatedFormatMatrixTwoFrameGIFAndSyntheticClip() async throws {
-        let modelURL = try requireModel()
+        _ = try requireModel()
         let engine = try sharedEngine()
         let gifURL = try requireSample("two-frame.gif")
         let clipURL = tempDir.appendingPathComponent("synthetic-clip.apng")
@@ -430,7 +430,7 @@ final class VisualInputRegressionTests: BEN3TestCase {
     }
 
     func testAnimatedOptionFlagsRunOnRealModel() throws {
-        let modelURL = try requireModel()
+        _ = try requireModel()
         let engine = try sharedEngine()
         let clipURL = tempDir.appendingPathComponent("flags-clip.apng")
         try VisualFixtures.writeAnimatedClipAPNG(to: clipURL)
@@ -456,7 +456,7 @@ final class VisualInputRegressionTests: BEN3TestCase {
     }
 
     func testInMemoryAnimatedFlagsAndGuidanceRunOnRealModel() throws {
-        let modelURL = try requireModel()
+        _ = try requireModel()
         let engine = try sharedEngine()
         let frames = VisualFixtures.animatedClipFrames()
         func run(_ label: String, mode: BEN3OutputMode = .mask(originalSize: false),
@@ -835,7 +835,7 @@ final class VisualInputRegressionTests: BEN3TestCase {
     // MARK: - 5. Snapshot / parity comparison mode
 
     func testVisualCorpusSnapshotOrCompare() throws {
-        let modelURL = try requireModel()
+        _ = try requireModel()
         let engine = try sharedEngine()
         let saveDir = ProcessInfo.processInfo.environment["BEN3_VISUAL_SAVE_DIR"]
         let compareDir = ProcessInfo.processInfo.environment["BEN3_VISUAL_COMPARE_DIR"]

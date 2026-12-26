@@ -329,7 +329,7 @@ final class ImageAndAnimationOutputTests: BEN3TestCase {
         XCTAssertEqual(try samplePremulRGBA(f1, x: 5, y: 8)[3], 0)
     }
 
-    func testStreamingMOVWriterCreatesValidProRes4444AlphaVideo() throws {
+    func testStreamingMOVWriterCreatesValidProRes4444AlphaVideo() async throws {
         let w = 32, h = 24
         var frame = [UInt8](repeating: 0, count: w * h * 4)
         for y in 0..<h {
@@ -345,11 +345,12 @@ final class ImageAndAnimationOutputTests: BEN3TestCase {
         try writer.finish()
 
         let asset = AVURLAsset(url: movURL)
-        let tracks = asset.tracks(withMediaType: .video)
+        let tracks = try await asset.loadTracks(withMediaType: .video)
         XCTAssertEqual(tracks.count, 1)
         let track = try XCTUnwrap(tracks.first)
-        XCTAssertEqual(Int(track.naturalSize.width), w)
-        XCTAssertEqual(Int(track.naturalSize.height), h)
+        let naturalSize = try await track.load(.naturalSize)
+        XCTAssertEqual(Int(naturalSize.width), w)
+        XCTAssertEqual(Int(naturalSize.height), h)
 
         let reader = try AVAssetReader(asset: asset)
         let output = AVAssetReaderTrackOutput(
