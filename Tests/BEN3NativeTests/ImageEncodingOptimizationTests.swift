@@ -330,75 +330,15 @@ final class ImageEncodingOptimizationTests: BEN3TestCase {
 
     // MARK: - Decontaminate / composite parity
 
-    /// Naive reference: mirrors `CPUOptimizationParityTests.referenceDecontaminate`
+    /// Naive reference: the shared `ParityOracles.referenceDecontaminate` oracle
     /// using only integer division and the original formulas.
-    private func referenceDecontaminate(
-        _ rgba: inout Data, mask: Data, width: Int, height: Int,
-        weightAt: (Int) -> UInt8
-    ) {
-        let pixelCount = width * height
-        let kernel = UInt32(max(3, min(31, ((min(width, height) / 80) | 1))))
-        let rowBytes = width * 4
-        var bufA = [UInt8](repeating: 0, count: pixelCount * 4)
-        var bufB = [UInt8](repeating: 0, count: pixelCount * 4)
-        rgba.withUnsafeBytes { rgbaRaw in
-            guard let rgbaPtr = rgbaRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            for i in 0..<pixelCount {
-                let base = i << 2
-                let a = Int(weightAt(i))
-                let w = (a * a + 127) / 255
-                bufA[base] = UInt8((Int(rgbaPtr[base]) * w + 127) / 255)
-                bufA[base &+ 1] = UInt8((Int(rgbaPtr[base &+ 1]) * w + 127) / 255)
-                bufA[base &+ 2] = UInt8((Int(rgbaPtr[base &+ 2]) * w + 127) / 255)
-                bufA[base &+ 3] = UInt8(w)
-            }
-        }
-        bufA.withUnsafeMutableBytes { aRaw in
-            bufB.withUnsafeMutableBytes { bRaw in
-                guard let bufAPtr = aRaw.baseAddress, let bufBPtr = bRaw.baseAddress else { return }
-                var vA = vImage_Buffer(data: bufAPtr, height: vImagePixelCount(height),
-                                       width: vImagePixelCount(width), rowBytes: rowBytes)
-                var vB = vImage_Buffer(data: bufBPtr, height: vImagePixelCount(height),
-                                       width: vImagePixelCount(width), rowBytes: rowBytes)
-                let flags = vImage_Flags(kvImageEdgeExtend)
-                XCTAssertEqual(vImageBoxConvolve_ARGB8888(&vA, &vB, nil, 0, 0, kernel, kernel, nil, flags), kvImageNoError)
-                XCTAssertEqual(vImageBoxConvolve_ARGB8888(&vB, &vA, nil, 0, 0, kernel, kernel, nil, flags), kvImageNoError)
-            }
-        }
-        rgba.withUnsafeMutableBytes { dstRaw in
-            guard let dst = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            for i in 0..<pixelCount {
-                let base = i << 2
-                let effectiveA = Int(weightAt(i))
-                if effectiveA == 0 {
-                    dst[base] = 0; dst[base &+ 1] = 0; dst[base &+ 2] = 0
-                    continue
-                }
-                let predA = Int(mask[i])
-                if predA == 255 { continue }
-                let bw = Int(bufA[base &+ 3])
-                guard bw > 0 else { continue }
-                let half = bw >> 1
-                let fR = min(255, (Int(bufA[base]) * 255 + half) / bw)
-                let fG = min(255, (Int(bufA[base &+ 1]) * 255 + half) / bw)
-                let fB = min(255, (Int(bufA[base &+ 2]) * 255 + half) / bw)
-                let alphaF = Float(predA) / 255.0
-                let conf = min(1.0, Float(bw) / 16.0)
-                let strength = (1.0 - alphaF) * conf
-                let keep = 1.0 - strength
-                dst[base] = UInt8(clamping: Int((Float(dst[base]) * keep + Float(fR) * strength).rounded()))
-                dst[base &+ 1] = UInt8(clamping: Int((Float(dst[base &+ 1]) * keep + Float(fG) * strength).rounded()))
-                dst[base &+ 2] = UInt8(clamping: Int((Float(dst[base &+ 2]) * keep + Float(fB) * strength).rounded()))
-            }
-        }
-    }
 
     func testDecontaminateForegroundMatchesNaiveReference() throws {
         for (w, h, seed) in [(37, 29, UInt64(11)), (160, 161, UInt64(12)), (640, 480, UInt64(13)),
                              (1024, 768, UInt64(14)), (100, 300, UInt64(15))] {
             let mask = Data(deterministicBytes(count: w * h, seed: seed &+ 1))
             var expected = makeRGBA(width: w, height: h, seed: seed, alpha: { _, _ in 255 })
-            referenceDecontaminate(&expected, mask: mask, width: w, height: h, weightAt: { mask[$0] })
+            ParityOracles.referenceDecontaminate(&expected, mask: mask, width: w, height: h, weightAt: { mask[$0] })
             var actual = makeRGBA(width: w, height: h, seed: seed, alpha: { _, _ in 255 })
             actual.withUnsafeMutableBytes { dstRaw in
                 mask.withUnsafeBytes { maskRaw in
@@ -464,7 +404,7 @@ final class ImageEncodingOptimizationTests: BEN3TestCase {
         }
         if decontaminate {
             let combined = out
-            referenceDecontaminate(&out, mask: mask, width: width, height: height,
+            ParityOracles.referenceDecontaminate(&out, mask: mask, width: width, height: height,
                                    weightAt: { combined[($0 << 2) &+ 3] })
         }
         if let bg = background {

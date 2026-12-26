@@ -346,9 +346,9 @@ enum FastPNGCodec {
 
     // MARK: - Chunk helpers
 
-    private static let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    static let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
 
-    private static func writeChunk(handle: FileHandle, type: String, payload: Data) throws {
+    static func writeChunk(handle: FileHandle, type: String, payload: Data) throws {
         let typeBytes = Array(type.utf8)
         guard typeBytes.count == 4 else { throw CodecError.couldNotWriteImage }
         var crc: UInt32 = 0
@@ -378,7 +378,11 @@ enum FastPNGCodec {
         }
     }
 
-    private static func appendBE(_ value: UInt32, to data: inout Data) {
+    static func appendBE(_ value: UInt32, to data: inout Data) {
+        var be = value.bigEndian
+        withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
+    }
+    static func appendBE(_ value: UInt16, to data: inout Data) {
         var be = value.bigEndian
         withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
     }

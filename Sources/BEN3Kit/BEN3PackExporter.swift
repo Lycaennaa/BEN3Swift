@@ -50,7 +50,7 @@ enum BEN3PackExporter {
         // prepared payload is a self-contained owned copy; once written it is
         // released. Read-only loader + mmap make producer concurrency safe.
         let parallelWindow = 4
-        var prepared = [PreparedActionResult?](repeating: nil, count: plan.actions.count)
+        var prepared = [Result<PreparedAction, Error>?](repeating: nil, count: plan.actions.count)
         let cond = NSCondition()
         let readyGroup = DispatchGroup()
         // Always wait for in-flight producers before returning so `archive` / `loader`
@@ -81,10 +81,12 @@ enum BEN3PackExporter {
             let entry = prepared[nextToWrite]!
             prepared[nextToWrite] = nil
             cond.unlock()
-            if let error = entry.error {
+            switch entry {
+            case .success(let action):
+                try action.write(to: &writer)
+            case .failure(let error):
                 throw error
             }
-            try entry.value.write(to: &writer)
             nextToWrite += 1
         }
 
@@ -171,18 +173,6 @@ enum BEN3PackExporter {
         }
     }
 
-    struct PreparedActionResult {
-        let value: PreparedAction
-        let error: Error?
-
-        init(value: PreparedAction) { self.value = value; self.error = nil }
-        init(error: Error) {
-            self.error = error
-            // Dummy value; callers throw before writing on error.
-            self.value = PreparedAction(name: "", encoding: .float32, layout: .native,
-                                        shape: [], data: Data(), scales: nil)
-        }
-    }
 
     /// Prepares one action's payload without touching the writer. Safe to run
     /// concurrently: `CheckpointPayloadLoader` / `ZipArchive` are read-only
@@ -190,27 +180,27 @@ enum BEN3PackExporter {
     private static func prepare(
         action: BEN3PackExportPlan.Action,
         loader: CheckpointPayloadLoader
-    ) -> PreparedActionResult {
+    ) -> Result<PreparedAction, Error> {
         do {
             switch action {
             case .foldedBatchNormConv(let inputs, let encoding):
                 let parts = try prepareFoldedConv(inputs: inputs, encoding: encoding, loader: loader)
-                return .init(value: PreparedAction.parts(parts))
+                return .success(PreparedAction.parts(parts))
             case .remapPixelShuffleConv(let desc, let stride, let encoding):
-                return .init(value: try prepareResizePixelShuffleConv(desc: desc, stride: stride, encoding: encoding, loader: loader))
+                return .success(try prepareResizePixelShuffleConv(desc: desc, stride: stride, encoding: encoding, loader: loader))
             case .remapUpsample3x3Conv(let desc, let encoding):
-                return .init(value: try prepareUpsample3x3Conv(desc: desc, encoding: encoding, loader: loader))
+                return .success(try prepareUpsample3x3Conv(desc: desc, encoding: encoding, loader: loader))
             case .directDPTConv(let desc, let encoding):
-                return .init(value: try prepareDirectDPTConv(desc: desc, encoding: encoding, loader: loader))
+                return .success(try prepareDirectDPTConv(desc: desc, encoding: encoding, loader: loader))
             case .nativeFloat16(let desc):
-                return .init(value: try prepareNativeFloat16(desc: desc, loader: loader))
+                return .success(try prepareNativeFloat16(desc: desc, loader: loader))
             case .nativeInt8Group64(let desc):
-                return .init(value: try prepareNativeInt8(desc: desc, loader: loader))
+                return .success(try prepareNativeInt8(desc: desc, loader: loader))
             case .nativeFloat32(let desc):
-                return .init(value: try prepareNativeFloat32(desc: desc, loader: loader))
+                return .success(try prepareNativeFloat32(desc: desc, loader: loader))
             }
         } catch {
-            return .init(error: error)
+            return .failure(error)
         }
     }
 

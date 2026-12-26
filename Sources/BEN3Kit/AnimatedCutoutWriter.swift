@@ -1,5 +1,4 @@
 import Foundation
-import zlib
 
 /// Pure-Swift streaming APNG encoder (`O(1)` memory for any frame count) supporting
 /// lossless 32-bit RGBA (smooth 8-bit alpha), 24-bit RGB, and 8-bit grayscale animations.
@@ -56,7 +55,6 @@ public final class StreamingAPNGWriter {
         }
     }
 
-    private static let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
     private static let acTLOffset: UInt64 = 8 + 25 // PNG signature (8) + IHDR chunk (25)
     private let destinationURL: URL
     private let tempURL: URL
@@ -92,6 +90,14 @@ public final class StreamingAPNGWriter {
     }
 
     public func addFrame(pixels: Data, width: Int, height: Int, duration: Double) throws {
+        do {
+            try addFrameBody(pixels: pixels, width: width, height: height, duration: duration)
+        } catch let error as FastPNGCodec.CodecError {
+            throw Self.mapCodecError(error)
+        }
+    }
+
+    private func addFrameBody(pixels: Data, width: Int, height: Int, duration: Double) throws {
         guard !finalized, let handle = fileHandle else { throw WriterError.couldNotWriteImage }
         let (pixelCount, overflow) = width.multipliedReportingOverflow(by: height)
         let (expectedBytes, byteOverflow) = pixelCount.multipliedReportingOverflow(by: layout.inputBytesPerPixel)
@@ -110,44 +116,54 @@ public final class StreamingAPNGWriter {
 
         let delayMs = UInt16(clamping: Int((min(max(duration, 0.02), 10.0) * 1000.0).rounded()))
         var fcTL = Data(capacity: 26)
-        appendBE(sequenceNumber, to: &fcTL); sequenceNumber += 1
-        appendBE(UInt32(width), to: &fcTL)
-        appendBE(UInt32(height), to: &fcTL)
-        appendBE(UInt32(0), to: &fcTL) // x_offset
-        appendBE(UInt32(0), to: &fcTL) // y_offset
-        appendBE(delayMs, to: &fcTL)   // delay_num
-        appendBE(UInt16(1000), to: &fcTL) // delay_den
+        FastPNGCodec.appendBE(sequenceNumber, to: &fcTL); sequenceNumber += 1
+        FastPNGCodec.appendBE(UInt32(width), to: &fcTL)
+        FastPNGCodec.appendBE(UInt32(height), to: &fcTL)
+        FastPNGCodec.appendBE(UInt32(0), to: &fcTL) // x_offset
+        FastPNGCodec.appendBE(UInt32(0), to: &fcTL) // y_offset
+        FastPNGCodec.appendBE(delayMs, to: &fcTL)   // delay_num
+        FastPNGCodec.appendBE(UInt16(1000), to: &fcTL) // delay_den
         fcTL.append(1) // APNG_DISPOSE_OP_BACKGROUND
         fcTL.append(0) // APNG_BLEND_OP_SOURCE
-        try writeChunk(handle: handle, type: "fcTL", payload: fcTL)
+        try FastPNGCodec.writeChunk(handle: handle, type: "fcTL", payload: fcTL)
 
         let zlibPayload = try encodeZlibImage(pixels: pixels, width: width, height: height)
         if frameCount == 0 {
-            try writeChunk(handle: handle, type: "IDAT", payload: zlibPayload)
+            try FastPNGCodec.writeChunk(handle: handle, type: "IDAT", payload: zlibPayload)
         } else {
             var fdAT = Data(capacity: 4 + zlibPayload.count)
-            appendBE(sequenceNumber, to: &fdAT); sequenceNumber += 1
+            FastPNGCodec.appendBE(sequenceNumber, to: &fdAT); sequenceNumber += 1
             fdAT.append(zlibPayload)
-            try writeChunk(handle: handle, type: "fdAT", payload: fdAT)
+            try FastPNGCodec.writeChunk(handle: handle, type: "fdAT", payload: fdAT)
         }
         frameCount += 1
     }
 
     public func finish() throws {
+        do {
+            try finishBody()
+        } catch let error as FastPNGCodec.CodecError {
+            throw Self.mapCodecError(error)
+        }
+    }
+
+    private func finishBody() throws {
         guard frameCount > 0 else { throw WriterError.noFrames }
         guard !finalized else { return }
         guard let handle = fileHandle else { throw WriterError.couldNotWriteImage }
 
-        try writeChunk(handle: handle, type: "IEND", payload: Data())
+        try FastPNGCodec.writeChunk(handle: handle, type: "IEND", payload: Data())
 
         // Patch acTL with final frameCount and fresh CRC-32.
         var acTL = Data(capacity: 8)
-        appendBE(frameCount, to: &acTL)
-        appendBE(UInt32(0), to: &acTL) // infinite loop
+        FastPNGCodec.appendBE(frameCount, to: &acTL)
+        FastPNGCodec.appendBE(UInt32(0), to: &acTL) // infinite loop
         do {
             try handle.seek(toOffset: Self.acTLOffset)
-            try writeChunk(handle: handle, type: "acTL", payload: acTL)
+            try FastPNGCodec.writeChunk(handle: handle, type: "acTL", payload: acTL)
             try handle.close()
+        } catch let error as FastPNGCodec.CodecError {
+            throw Self.mapCodecError(error)
         } catch {
             throw WriterError.couldNotWriteImage
         }
@@ -162,20 +178,34 @@ public final class StreamingAPNGWriter {
 
     private func writeHeader(handle: FileHandle, width: UInt32, height: UInt32) throws {
         do {
-            try handle.write(contentsOf: Self.pngSignature)
+            try handle.write(contentsOf: FastPNGCodec.pngSignature)
         } catch {
             throw WriterError.couldNotWriteImage
         }
         var ihdr = Data(capacity: 13)
-        appendBE(width, to: &ihdr)
-        appendBE(height, to: &ihdr)
+        FastPNGCodec.appendBE(width, to: &ihdr)
+        FastPNGCodec.appendBE(height, to: &ihdr)
         ihdr.append(contentsOf: [8, layout.pngColorType, 0, 0, 0])
-        try writeChunk(handle: handle, type: "IHDR", payload: ihdr)
+        do {
+            try FastPNGCodec.writeChunk(handle: handle, type: "IHDR", payload: ihdr)
+            var acTL = Data(capacity: 8)
+            FastPNGCodec.appendBE(UInt32(1), to: &acTL) // placeholder patched in finish()
+            FastPNGCodec.appendBE(UInt32(0), to: &acTL) // infinite loop
+            try FastPNGCodec.writeChunk(handle: handle, type: "acTL", payload: acTL)
+        } catch let error as FastPNGCodec.CodecError {
+            throw Self.mapCodecError(error)
+        }
+    }
 
-        var acTL = Data(capacity: 8)
-        appendBE(UInt32(1), to: &acTL) // placeholder patched in finish()
-        appendBE(UInt32(0), to: &acTL) // infinite loop
-        try writeChunk(handle: handle, type: "acTL", payload: acTL)
+    /// The single `CodecError` -> `WriterError` translation for this file:
+    /// public entry points map at their boundary, and the private
+    /// `encodeZlibImage` wrapper reuses the same mapping.
+    private static func mapCodecError(_ error: FastPNGCodec.CodecError) -> WriterError {
+        switch error {
+        case .invalidDimensions: return .invalidDimensions
+        case .compressionFailed: return .compressionFailed
+        case .couldNotWriteImage: return .couldNotWriteImage
+        }
     }
 
     private func encodeZlibImage(pixels: Data, width: Int, height: Int) throws -> Data {
@@ -191,53 +221,10 @@ public final class StreamingAPNGWriter {
                 )
             }
         } catch let error as FastPNGCodec.CodecError {
-            switch error {
-            case .invalidDimensions: throw WriterError.invalidDimensions
-            case .compressionFailed, .couldNotWriteImage: throw WriterError.compressionFailed
-            }
+            throw Self.mapCodecError(error)
         }
     }
 
-    private func writeChunk(handle: FileHandle, type: String, payload: Data) throws {
-        let typeBytes = Array(type.utf8)
-        guard typeBytes.count == 4 else { throw WriterError.couldNotWriteImage }
-        var crc: UInt32 = 0
-        typeBytes.withUnsafeBufferPointer { typeRaw in
-            if let base = typeRaw.baseAddress {
-                crc = UInt32(truncatingIfNeeded: zlib.crc32_z(
-                    0, UnsafeRawPointer(base).assumingMemoryBound(to: Bytef.self), typeBytes.count))
-            }
-        }
-        payload.withUnsafeBytes { raw in
-            if let base = raw.baseAddress {
-                crc = UInt32(truncatingIfNeeded: zlib.crc32_z(
-                    uLong(crc), base.assumingMemoryBound(to: Bytef.self), payload.count))
-            }
-        }
-
-        var header = Data(capacity: 8)
-        appendBE(UInt32(payload.count), to: &header)
-        header.append(contentsOf: typeBytes)
-        var trailer = Data(capacity: 4)
-        appendBE(crc, to: &trailer)
-        do {
-            try handle.write(contentsOf: header)
-            if !payload.isEmpty { try handle.write(contentsOf: payload) }
-            try handle.write(contentsOf: trailer)
-        } catch {
-            throw WriterError.couldNotWriteImage
-        }
-    }
-
-    private func appendBE(_ value: UInt32, to data: inout Data) {
-        var be = value.bigEndian
-        withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
-    }
-
-    private func appendBE(_ value: UInt16, to data: inout Data) {
-        var be = value.bigEndian
-        withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
-    }
 }
 
 /// Streaming color/transparent GIF89a writer using per-frame median-cut quantization

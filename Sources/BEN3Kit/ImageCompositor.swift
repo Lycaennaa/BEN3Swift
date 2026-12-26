@@ -111,19 +111,9 @@ public enum ImageCompositor {
             guard let dstBase = malloc(dstCount) else { throw CompositorError.resizeFailed(-1) }
             let err: vImage_Error = maskBytes.withUnsafeBytes { srcRaw in
                 guard let srcBase = srcRaw.baseAddress else { return kvImageMemoryAllocationError }
-                var src = vImage_Buffer(
-                    data: UnsafeMutableRawPointer(mutating: srcBase),
-                    height: vImagePixelCount(fromHeight),
-                    width: vImagePixelCount(fromWidth),
-                    rowBytes: fromWidth
-                )
-                var dst = vImage_Buffer(
-                    data: dstBase,
-                    height: vImagePixelCount(toHeight),
-                    width: vImagePixelCount(toWidth),
-                    rowBytes: toWidth
-                )
-                return vImageScale_Planar8(&src, &dst, nil, vImage_Flags(kvImageHighQualityResampling))
+                return Self.scalePlanar8(
+                    srcBase: UnsafeMutableRawPointer(mutating: srcBase), srcWidth: fromWidth, srcHeight: fromHeight,
+                    dstBase: dstBase, dstWidth: toWidth, dstHeight: toHeight)
             }
             guard err == kvImageNoError else {
                 free(dstBase)
@@ -137,25 +127,53 @@ public enum ImageCompositor {
                 guard let srcBase = srcRaw.baseAddress, let dstBase = dstRaw.baseAddress else {
                     return kvImageMemoryAllocationError
                 }
-                var src = vImage_Buffer(
-                    data: UnsafeMutableRawPointer(mutating: srcBase),
-                    height: vImagePixelCount(fromHeight),
-                    width: vImagePixelCount(fromWidth),
-                    rowBytes: fromWidth
-                )
-                var dst = vImage_Buffer(
-                    data: dstBase,
-                    height: vImagePixelCount(toHeight),
-                    width: vImagePixelCount(toWidth),
-                    rowBytes: toWidth
-                )
-                return vImageScale_Planar8(&src, &dst, nil, vImage_Flags(kvImageHighQualityResampling))
+                return Self.scalePlanar8(
+                    srcBase: UnsafeMutableRawPointer(mutating: srcBase), srcWidth: fromWidth, srcHeight: fromHeight,
+                    dstBase: dstBase, dstWidth: toWidth, dstHeight: toHeight)
             }
         }
         guard err == kvImageNoError else {
             throw CompositorError.resizeFailed(err)
         }
         return output
+    }
+
+    /// Single `vImageScale_Planar8` call site: builds both buffers from raw
+    /// pointers so the large (malloc) and small (Data) resize paths share
+    /// the buffer construction and resampling flags.
+    private static func scalePlanar8(
+        srcBase: UnsafeMutableRawPointer, srcWidth: Int, srcHeight: Int,
+        dstBase: UnsafeMutableRawPointer, dstWidth: Int, dstHeight: Int
+    ) -> vImage_Error {
+        var src = vImage_Buffer(
+            data: srcBase,
+            height: vImagePixelCount(srcHeight),
+            width: vImagePixelCount(srcWidth),
+            rowBytes: srcWidth
+        )
+        var dst = vImage_Buffer(
+            data: dstBase,
+            height: vImagePixelCount(dstHeight),
+            width: vImagePixelCount(dstWidth),
+            rowBytes: dstWidth
+        )
+        return vImageScale_Planar8(&src, &dst, nil, vImage_Flags(kvImageHighQualityResampling))
+    }
+
+    /// Row-major per-pixel dispatch: one parallel threshold (262_144 pixels),
+    /// split by rows on large images. Every compositeCutoutInPlace body is a
+    /// pure function of its pixel index, so the parallel/serial decision
+    /// lives here once instead of in each body.
+    private static func forEachPixel(
+        pixelCount: Int, height: Int, width: Int, body: (Int) -> Void
+    ) {
+        if pixelCount >= 262_144 {
+            DispatchQueue.concurrentPerform(iterations: height) { y in
+                for x in 0..<width { body(y * width + x) }
+            }
+        } else {
+            for i in 0..<pixelCount { body(i) }
+        }
     }
 
     /// Suppresses background color bleed on semi-transparent boundary pixels (hair, fur, feathers)
@@ -459,13 +477,7 @@ public enum ImageCompositor {
                             dst[base &+ 2] = UInt8((tB &+ (tB >> 8)) >> 8)
                             dst[base &+ 3] = 255
                         }
-                        if pixelCount >= 262_144 {
-                            DispatchQueue.concurrentPerform(iterations: height) { y in
-                                for x in 0..<width { fusedBody(y * width + x) }
-                            }
-                        } else {
-                            for i in 0..<pixelCount { fusedBody(i) }
-                        }
+                        Self.forEachPixel(pixelCount: pixelCount, height: height, width: width, body: fusedBody)
                     } else {
                         let fusedBody: (Int) -> Void = { i in
                             let base = i << 2
@@ -480,13 +492,7 @@ public enum ImageCompositor {
                                     .assumingMemoryBound(to: UInt32.self)[0] = 0
                             }
                         }
-                        if pixelCount >= 262_144 {
-                            DispatchQueue.concurrentPerform(iterations: height) { y in
-                                for x in 0..<width { fusedBody(y * width + x) }
-                            }
-                        } else {
-                            for i in 0..<pixelCount { fusedBody(i) }
-                        }
+                        Self.forEachPixel(pixelCount: pixelCount, height: height, width: width, body: fusedBody)
                     }
                     return
                 }
@@ -500,13 +506,7 @@ public enum ImageCompositor {
                     dst[base &+ 3] = srcA == 255 ? UInt8(predA)
                         : UInt8(div255(srcA, predA))
                 }
-                if pixelCount >= 262_144 {
-                    DispatchQueue.concurrentPerform(iterations: height) { y in
-                        for x in 0..<width { combineBody(y * width + x) }
-                    }
-                } else {
-                    for i in 0..<pixelCount { combineBody(i) }
-                }
+                Self.forEachPixel(pixelCount: pixelCount, height: height, width: width, body: combineBody)
                 try decontaminateForeground(
                     rgba8: dst,
                     predictedMask: m,
@@ -535,13 +535,7 @@ public enum ImageCompositor {
                         dst[base &+ 2] = UInt8((tB &+ (tB >> 8)) >> 8)
                         dst[base &+ 3] = 255
                     }
-                    if pixelCount >= 262_144 {
-                        DispatchQueue.concurrentPerform(iterations: height) { y in
-                            for x in 0..<width { blendBody(y * width + x) }
-                        }
-                    } else {
-                        for i in 0..<pixelCount { blendBody(i) }
-                    }
+                    Self.forEachPixel(pixelCount: pixelCount, height: height, width: width, body: blendBody)
                 }
                 }
         }

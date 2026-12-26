@@ -6,31 +6,17 @@ import MetalPerformanceShaders
 /// Runs Scale 4 -> Scale 3 -> Scale 2 -> Fused 16-strip Fine + 4x sub-strip Tail (producing all 3
 /// compact 1 MiB candidate masks on the fly so the 32/64 MiB path1 buffer never needs to exist).
 final class DPTDecoder {
-    struct StripPlan {
-        let inputStartRow: Int
-        let validOutputStartRow: Int
+    /// One strip of a halo-clamped tiling over an `inputTotal`-row input,
+    /// upsampled by `outputScale`. `inputStart` is the halo-expanded start
+    /// (clamped into bounds); the valid slice begins `validOutputStart`
+    /// rows into the upsampled strip, and `globalOutputStart` is that
+    /// slice's row in the full output. All strip geometry in this decoder
+    /// (Scale 2, Fine, Tail sub-strips) is this one formula.
+    struct StripPlan: Equatable {
+        let inputStart: Int
+        let validOutputStart: Int
         let validOutputHeight: Int
-    }
-
-    struct Scale2StripPlan {
-        let inputStartRow64: Int
-        let validOutputStartRow128: Int
-        let validOutputHeight128: Int
-        let globalOutputStartRow128: Int
-    }
-
-    struct FineStripPlan {
-        let inputStartRow64: Int
-        let validOutputStartRow256: Int
-        let validOutputHeight256: Int
-        let globalOutputStartRow256: Int
-    }
-
-    struct TailSubStripPlan {
-        let localInputStartRow256: Int
-        let validOutputStartRow1024: Int
-        let validOutputHeight1024: Int
-        let globalOutputStartRow1024: Int
+        let globalOutputStart: Int
     }
 
     private let runtime: MetalRuntime
@@ -139,102 +125,76 @@ final class DPTDecoder {
 
     // MARK: - Strip Tiling Geometry (Unit-Tested)
 
-    static func makeFineStripPlans(stripCount: Int) -> (uniformHeight64: Int, plans: [FineStripPlan]) {
-        if stripCount == 1 {
-            return (64, [FineStripPlan(
-                inputStartRow64: 0,
-                validOutputStartRow256: 0,
-                validOutputHeight256: 256,
-                globalOutputStartRow256: 0
+    /// The one strip-tiling builder. Every stage's geometry is
+    /// `makeStripPlans(inputTotal:stripCount:halo:outputScale:)`: core
+    /// rows are `inputTotal / stripCount`, each strip carries `halo` rows
+    /// on both sides, and the input start is clamped into bounds. The
+    /// valid slice is the core (plus halo shift) in upsampled output rows.
+    static func makeStripPlans(
+        inputTotal: Int, stripCount: Int, halo: Int, outputScale: Int
+    ) -> (uniformHeight: Int, plans: [StripPlan]) {
+        // Single strip: the whole input, no halo expansion.
+        guard stripCount != 1 else {
+            return (inputTotal, [StripPlan(
+                inputStart: 0, validOutputStart: 0,
+                validOutputHeight: inputTotal * outputScale, globalOutputStart: 0
             )])
         }
-        let halo64 = 2
-        let baseH64 = 64 / stripCount
-        let uniformH64 = baseH64 + 2 * halo64
-        var plans: [FineStripPlan] = []
-        plans.reserveCapacity(stripCount)
-        for s in 0..<stripCount {
-            let coreStart64 = s * baseH64
-            let inStart64 = min(max(0, coreStart64 - halo64), 64 - uniformH64)
-            plans.append(FineStripPlan(
-                inputStartRow64: inStart64,
-                validOutputStartRow256: (coreStart64 - inStart64) * 4,
-                validOutputHeight256: baseH64 * 4,
-                globalOutputStartRow256: coreStart64 * 4
-            ))
-        }
-        return (uniformH64, plans)
-    }
-
-    static func makeStripPlans(stripCount: Int) -> (uniformHeight: Int, plans: [StripPlan]) {
-        if stripCount == 1 {
-            return (256, [StripPlan(inputStartRow: 0, validOutputStartRow: 0, validOutputHeight: 1024)])
-        }
-        let halo256 = 3
-        let baseHeight256 = 256 / stripCount
-        let uniformHeight = baseHeight256 + 2 * halo256
+        let base = inputTotal / stripCount
+        let uniformHeight = base + 2 * halo
         var plans: [StripPlan] = []
         plans.reserveCapacity(stripCount)
         for s in 0..<stripCount {
-            let coreStart = s * baseHeight256
-            let inStart = min(max(0, coreStart - halo256), 256 - uniformHeight)
+            let coreStart = s * base
+            let inStart = min(max(0, coreStart - halo), inputTotal - uniformHeight)
             plans.append(StripPlan(
-                inputStartRow: inStart,
-                validOutputStartRow: (coreStart - inStart) * 4,
-                validOutputHeight: baseHeight256 * 4
+                inputStart: inStart,
+                validOutputStart: (coreStart - inStart) * outputScale,
+                validOutputHeight: base * outputScale,
+                globalOutputStart: coreStart * outputScale
             ))
         }
         return (uniformHeight, plans)
     }
 
+    static func makeFineStripPlans(stripCount: Int) -> (uniformHeight64: Int, plans: [StripPlan]) {
+        let r = makeStripPlans(inputTotal: 64, stripCount: stripCount, halo: 2, outputScale: 4)
+        return (r.uniformHeight, r.plans)
+    }
+
+    static func makeScale2StripPlans(stripCount: Int = 8) -> (uniformHeight64: Int, plans: [StripPlan]) {
+        let r = makeStripPlans(inputTotal: 64, stripCount: stripCount, halo: 4, outputScale: 2)
+        return (r.uniformHeight, r.plans)
+    }
+
+    /// Tail sub-strips subdivide one Fine strip's valid 256-row slice.
+    /// `finePlan`'s valid slice is `validOutputStart`..`+validOutputHeight`
+    /// in 256-row coordinates; each sub-strip carries `halo` rows of
+    /// context around its valid core, clamped into the Fine strip's
+    /// `fineHeight256`-row input. Returned `inputStart` is therefore
+    /// local to the Fine strip (its 64-row start is added by the caller),
+    /// and `globalOutputStart` is in 1024-row coordinates.
     static func makeTailSubStripPlans(
-        finePlan: FineStripPlan,
+        finePlan: StripPlan,
         fineHeight256: Int,
         subCount: Int = 4
-    ) -> (uniformSubHeight256: Int, plans: [TailSubStripPlan]) {
+    ) -> (uniformSubHeight256: Int, plans: [StripPlan]) {
         let halo256 = 3
-        let validPerSub256 = finePlan.validOutputHeight256 / subCount
+        let validPerSub256 = finePlan.validOutputHeight / subCount
         let subH256 = validPerSub256 + 2 * halo256
-        var plans: [TailSubStripPlan] = []
+        var plans: [StripPlan] = []
         plans.reserveCapacity(subCount)
         for sub in 0..<subCount {
-            let localValidStart256 = finePlan.validOutputStartRow256 + sub * validPerSub256
+            let localValidStart256 = finePlan.validOutputStart + sub * validPerSub256
             let localInStart256 = min(max(0, localValidStart256 - halo256), fineHeight256 - subH256)
-            plans.append(TailSubStripPlan(
-                localInputStartRow256: localInStart256,
-                validOutputStartRow1024: (localValidStart256 - localInStart256) * 4,
-                validOutputHeight1024: validPerSub256 * 4,
-                globalOutputStartRow1024: (finePlan.globalOutputStartRow256 + sub * validPerSub256) * 4
+            plans.append(StripPlan(
+                inputStart: localInStart256,
+                validOutputStart: (localValidStart256 - localInStart256) * 4,
+                validOutputHeight: validPerSub256 * 4,
+                globalOutputStart: (finePlan.globalOutputStart + sub * validPerSub256) * 4
             ))
         }
         return (subH256, plans)
-    }
-
-    static func makeScale2StripPlans(stripCount: Int = 8) -> (uniformHeight64: Int, plans: [Scale2StripPlan]) {
-        if stripCount == 1 {
-            return (64, [Scale2StripPlan(
-                inputStartRow64: 0,
-                validOutputStartRow128: 0,
-                validOutputHeight128: 128,
-                globalOutputStartRow128: 0
-            )])
-        }
-        let halo64 = 4
-        let baseH64 = 64 / stripCount
-        let uniformH64 = baseH64 + 2 * halo64
-        var plans: [Scale2StripPlan] = []
-        plans.reserveCapacity(stripCount)
-        for s in 0..<stripCount {
-            let coreStart64 = s * baseH64
-            let inStart64 = min(max(0, coreStart64 - halo64), 64 - uniformH64)
-            plans.append(Scale2StripPlan(
-                inputStartRow64: inStart64,
-                validOutputStartRow128: (coreStart64 - inStart64) * 2,
-                validOutputHeight128: baseH64 * 2,
-                globalOutputStartRow128: coreStart64 * 2
-            ))
-        }
-        return (uniformH64, plans)
     }
 
     // MARK: - Stages 1A, 1B, 1C (Pyramid Scales 4, 3, 2)
@@ -410,7 +370,7 @@ final class DPTDecoder {
 
         try executeSync { cb in
             for plan in scale2Plans {
-                try self.encodeTokensToTex(cb: cb, feature: f1, startRow64: plan.inputStartRow64, dst: tF1, height: h64)
+                try self.encodeTokensToTex(cb: cb, feature: f1, startRow64: plan.inputStart, dst: tF1, height: h64)
                 try self.encodeConv(cb: cb, conv: proj1, src: tF1, dst: tS2_64)
                 try self.encodeConv(cb: cb, conv: r1Conv, src: tS2_64, dst: tPsIn)
                 try self.encodePixelShuffleBias(cb: cb, src: tPsIn, dst: tS2_128, biasBuf: r1Bias, scale: 2, applyRelu: false)
@@ -422,7 +382,7 @@ final class DPTDecoder {
                 // Fused skip: tC = (tB + tA) + bilinear2x(path3At64, offset) ; tA = relu(tC)
                 try self.encodeRCUSkipBilinearRelu(
                     cb: cb, a: tB, b: tA, coarse: path3At64,
-                    coarseRowOffset: plan.inputStartRow64,
+                    coarseRowOffset: plan.inputStart,
                     dstSkip: tC, dstRelu: tA)
                 // resConfUnit2: relu -> conv1 -> conv2 -> residual add into tC
                 try self.encodeConv(cb: cb, conv: rcu2C1, src: tA, dst: tB)
@@ -431,9 +391,9 @@ final class DPTDecoder {
                 try self.encodeConv(cb: cb, conv: outConv2, src: tC, dst: tA)
                 try self.encodeTexCopyRows(
                     cb: cb, src: tA, dst: path2At128,
-                    srcStartRow: plan.validOutputStartRow128,
-                    dstStartRow: plan.globalOutputStartRow128,
-                    rowCount: plan.validOutputHeight128
+                    srcStartRow: plan.validOutputStart,
+                    dstStartRow: plan.globalOutputStart,
+                    rowCount: plan.validOutputHeight
                 )
             }
         }
@@ -523,7 +483,7 @@ final class DPTDecoder {
                 let batchEnd = min(stripIdx + 2, finePlans.count)
                 let cb = runtime.makeMPSCommandBuffer()
                 for plan in finePlans[stripIdx..<batchEnd] {
-                    try self.encodeTokensToTex(cb: cb, feature: feature0, startRow64: plan.inputStartRow64, dst: tF0, height: h64)
+                    try self.encodeTokensToTex(cb: cb, feature: feature0, startRow64: plan.inputStart, dst: tF0, height: h64)
                     try self.encodeConv(cb: cb, conv: proj0, src: tF0, dst: tP0)
                     try self.encodeConv(cb: cb, conv: resize0, src: tP0, dst: tPsIn)
                     try self.encodePixelShuffleBias(cb: cb, src: tPsIn, dst: tA, biasBuf: resize0Bias, scale: 4, applyRelu: false)
@@ -535,7 +495,7 @@ final class DPTDecoder {
                     // tA = relu(tC). path2At128 rows are inputStartRow64*2..+h64*2.
                     try self.encodeRCUSkipBilinearRelu(
                         cb: cb, a: tB, b: tA, coarse: path2At128,
-                        coarseRowOffset: plan.inputStartRow64 * 2,
+                        coarseRowOffset: plan.inputStart * 2,
                         dstSkip: tC, dstRelu: tA)
                     try self.encodeConv(cb: cb, conv: rcu2C1, src: tA, dst: tB)
                     try self.encodeConv(cb: cb, conv: rcu2C2, src: tB, dst: tA)
@@ -544,14 +504,14 @@ final class DPTDecoder {
                     if knownHeads == nil {
                         try self.encodeMaskedChannelSum(
                             cb: cb, src: tA, outSum: sumBuf,
-                            validStart: plan.validOutputStartRow256,
-                            validEnd: plan.validOutputStartRow256 + plan.validOutputHeight256,
+                            validStart: plan.validOutputStart,
+                            validEnd: plan.validOutputStart + plan.validOutputHeight,
                             outOffset: stripIdx * 256)
                     }
                     try self.encodeTexCopyRows(
                         cb: cb, src: tA, dst: path1,
-                        srcStartRow: plan.validOutputStartRow256, dstStartRow: plan.globalOutputStartRow256,
-                        rowCount: plan.validOutputHeight256)
+                        srcStartRow: plan.validOutputStart, dstStartRow: plan.globalOutputStart,
+                        rowCount: plan.validOutputHeight)
                     stripIdx += 1
                 }
                 cb.commit()
@@ -636,7 +596,7 @@ final class DPTDecoder {
                 let finePlan = finePlans[unit / subCount]
                 let (_, subPlans) = Self.makeTailSubStripPlans(finePlan: finePlan, fineHeight256: h256, subCount: subCount)
                 let subPlan = subPlans[unit % subCount]
-                try self.encodeBilinear2x(cb: cb, src: path1, dst: t512A, srcRowOffset: finePlan.inputStartRow64 * 4 + subPlan.localInputStartRow256, srcHeight: subH256)
+                try self.encodeBilinear2x(cb: cb, src: path1, dst: t512A, srcRowOffset: finePlan.inputStart * 4 + subPlan.inputStart, srcHeight: subH256)
                 try self.encodeConv(cb: cb, conv: tailConv1, src: t512A, dst: tC1)
                 try self.encodeConv(cb: cb, conv: tailUp0, src: tC1, dst: t512A)
                 try self.encodePixelShuffleBias(cb: cb, src: t512A, dst: tPs, biasBuf: tailUp0Bias, scale: 2, applyRelu: true)
@@ -645,10 +605,10 @@ final class DPTDecoder {
                     try self.encodeConv(cb: cb, conv: head0Convs[slot].conv, src: tU2, dst: tH0)
                     try self.encodeHead1x1SigmoidU8(
                         cb: cb, src: tH0, dst: outBuf,
-                        dstOffset: slot * maskSize + subPlan.globalOutputStartRow1024 * BEN3ModelSpec.inputSize,
+                        dstOffset: slot * maskSize + subPlan.globalOutputStart * BEN3ModelSpec.inputSize,
                         weights32: head2Weights[slot], bias: head2Biases[slot],
-                        validStart: subPlan.validOutputStartRow1024,
-                        validHeight: subPlan.validOutputHeight1024)
+                        validStart: subPlan.validOutputStart,
+                        validHeight: subPlan.validOutputHeight)
                 }
                 unitIdx += 1
             }

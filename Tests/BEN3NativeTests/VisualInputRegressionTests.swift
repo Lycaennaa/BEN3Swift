@@ -28,8 +28,14 @@ final class VisualInputRegressionTests: BEN3TestCase {
     // Shared warm FP16 engine for the read-only real-model tests. Tests that
     // assert cached-vs-uncached / one-shot-vs-warm parity keep dedicated
     // fresh engines. Built lazily so no-model runs skip before touching it.
+    // Guarded by `sharedEngineLock` so parallel XCTest execution cannot
+    // race the lazy build; ownership stays with this test class, and the
+    // engine is process-lifetime by design (one warm GPU engine per run).
     private static var sharedFP16Engine: BEN3Engine?
+    private static let sharedEngineLock = NSLock()
     private func sharedEngine() throws -> BEN3Engine {
+        Self.sharedEngineLock.lock()
+        defer { Self.sharedEngineLock.unlock() }
         if let cached = Self.sharedFP16Engine { return cached }
         let engine = try BEN3Engine(checkpointURL: try requireModel(), precision: .fp16)
         Self.sharedFP16Engine = engine

@@ -68,6 +68,33 @@ final class DINOv3Encoder {
         }
     }
 
+    /// Resolves the weight source once; every downstream decision
+    /// (chunking, workspace, vector staging, GEMM operands) is a method
+    /// on this value, not a re-test of the predicate.
+    struct WeightSource {
+        let isZeroCopy: Bool
+        let chunkSize: Int
+
+        init(isZeroCopy: Bool) {
+            self.isZeroCopy = isZeroCopy
+            self.chunkSize = isZeroCopy ? 2048 : 512
+        }
+
+        /// Pack-mmap binding for a weight, or nil when this source
+        /// stages weights instead.
+        func zeroCopyBuffer(named name: String, in weights: BEN3WeightStore, targetType: MPSDataType, device: MTLDevice) -> (buffer: MTLBuffer, offset: Int)? {
+            guard isZeroCopy else { return nil }
+            return weights.zeroCopyBuffer(named: name, targetType: targetType, device: device)
+        }
+
+        /// Group-64 INT8 descriptor for a weight, or nil when this
+        /// source stages weights instead.
+        func int8Descriptors(named name: String, in weights: BEN3WeightStore, device: MTLDevice) -> (buffer: MTLBuffer, dataOffset: Int, scaleOffset: Int, outer: Int, inner: Int)? {
+            guard isZeroCopy else { return nil }
+            return weights.zeroCopyInt8Descriptors(named: name, device: device)
+        }
+    }
+
     init(runtime: MetalRuntime, weights: BEN3WeightStore) throws {
         self.runtime = runtime
 
@@ -135,10 +162,9 @@ final class DINOv3Encoder {
         // Zero-copy fast path: packed FP16 weights read directly from the mmap
         // (or group-64 INT8 dequantized on GPU). Falls back to the staging path
         // for .pth / .fp32 / .mixed and when the pack buffer is unavailable.
-        let zeroCopyAvailable = weights.zeroCopyBuffer(named: layers[0].qWeight, targetType: actType, device: runtime.device) != nil
-            || weights.zeroCopyInt8Descriptors(named: layers[0].qWeight, device: runtime.device) != nil
-        let useZeroCopy = isFP16 && zeroCopyAvailable
-        let chunkSize = useZeroCopy ? 2048 : 512
+        let weightSource = WeightSource(isZeroCopy: isFP16 && (weights.zeroCopyBuffer(named: layers[0].qWeight, targetType: actType, device: runtime.device) != nil
+            || weights.zeroCopyInt8Descriptors(named: layers[0].qWeight, device: runtime.device) != nil))
+        let chunkSize = weightSource.chunkSize
 
         // Single in-place hidden state buffer xBuf (becomes feature 3 at layer 11).
         let xBuf = try runtime.makeSharedBuffer(byteLength: seqLen * hidden * elemBytes)
@@ -165,16 +191,16 @@ final class DINOv3Encoder {
                 memcpy(imgBuf.contents(), base, rgbaBytes)
             }
             image = nil
-            if useZeroCopy {
+            if weightSource.isZeroCopy {
                 // Zero-copy Stage 0: prefix tokens + patch projection weight stay in the
                 // pack mmap; only the small patch bias is staged (it is read via kernel).
                 try weights.copyTensor(named: patchBiasName, into: patchBBuf, targetType: .float32)
-                if let clsZc = weights.zeroCopyBuffer(named: clsTokenName, targetType: actType, device: runtime.device) {
+                if let clsZc = weightSource.zeroCopyBuffer(named: clsTokenName, in: weights, targetType: actType, device: runtime.device) {
                     memcpy(xBuf.contents(), clsZc.buffer.contents().advanced(by: clsZc.offset), hidden * elemBytes)
                 } else {
                     try weights.copyTensor(named: clsTokenName, into: xBuf, byteOffset: 0, targetType: actType)
                 }
-                if let regZc = weights.zeroCopyBuffer(named: registerTokensName, targetType: actType, device: runtime.device) {
+                if let regZc = weightSource.zeroCopyBuffer(named: registerTokensName, in: weights, targetType: actType, device: runtime.device) {
                     memcpy(xBuf.contents().advanced(by: hidden * elemBytes),
                            regZc.buffer.contents().advanced(by: regZc.offset),
                            BEN3ModelSpec.registerTokenCount * hidden * elemBytes)
@@ -213,7 +239,7 @@ final class DINOv3Encoder {
             )
             let packedMat = MPSMatrix(buffer: packedBuf, descriptor: MPSMatrixDescriptor(rows: patchCount, columns: hidden, rowBytes: hidden * elemBytes, dataType: actType))
             let weightMat: MPSMatrix
-            if let zc = useZeroCopy ? weights.zeroCopyBuffer(named: patchWeightName, targetType: actType, device: runtime.device) : nil {
+            if let zc = weightSource.zeroCopyBuffer(named: patchWeightName, in: weights, targetType: actType, device: runtime.device) {
                 weightMat = MPSMatrix(buffer: zc.buffer, offset: zc.offset, descriptor: MPSMatrixDescriptor(rows: hidden, columns: hidden, rowBytes: hidden * elemBytes, dataType: actType))
             } else {
                 weightMat = MPSMatrix(buffer: patchWBuf, descriptor: MPSMatrixDescriptor(rows: hidden, columns: hidden, rowBytes: hidden * elemBytes, dataType: actType))
@@ -275,7 +301,7 @@ final class DINOv3Encoder {
         let chunkA: MTLBuffer?
         let chunkB: MTLBuffer
         let bufQ: MTLBuffer?
-        if useZeroCopy {
+        if weightSource.isZeroCopy {
             let kvPad = (seqLen + 31) & ~31
             bufNorm = try runtime.makeSharedBuffer(byteLength: max(seqLen * hidden, 12 * kvPad * 64) * elemBytes)
             slotKV = try runtime.makeSharedBuffer(byteLength: max(2 * 12 * kvPad * 64, chunkSize * mlpDim) * elemBytes)
@@ -299,7 +325,7 @@ final class DINOv3Encoder {
         }
         // Zero-copy mode reads 1D vector weights straight from the pack
         // mmap (see `zeroCopyVector`); only the staging path stages vecBufs.
-        let vecBufCount = useZeroCopy ? 0 : 1
+        let vecBufCount = weightSource.isZeroCopy ? 0 : 1
         var vecBufs: [MTLBuffer] = []
         vecBufs.reserveCapacity(vecBufCount)
         for _ in 0..<vecBufCount {
@@ -351,12 +377,11 @@ final class DINOv3Encoder {
             stagedBuffer: MTLBuffer?,
             stagedOffset: Int
         ) throws -> MPSMatrix {
-            if useZeroCopy {
-                if let zc = weights.zeroCopyBuffer(named: name, targetType: actType, device: runtime.device) {
-                    return MPSMatrix(buffer: zc.buffer, offset: zc.offset,
-                                     descriptor: MPSMatrixDescriptor(rows: rows, columns: cols, rowBytes: rowBytes, dataType: actType))
-                }
-                if let d = weights.zeroCopyInt8Descriptors(named: name, device: runtime.device), let scratch = int8Scratch {
+            if let zc = weightSource.zeroCopyBuffer(named: name, in: weights, targetType: actType, device: runtime.device) {
+                return MPSMatrix(buffer: zc.buffer, offset: zc.offset,
+                                 descriptor: MPSMatrixDescriptor(rows: rows, columns: cols, rowBytes: rowBytes, dataType: actType))
+            }
+            if let d = weightSource.int8Descriptors(named: name, in: weights, device: runtime.device), let scratch = int8Scratch {
                     // Dequantize this one weight on GPU into the scratch; the GEMM reads
                     // scratch (rows=d.outer, cols=d.inner, rowBytes=d.inner*elemBytes).
                     // NOTE: caller must not interleave another dequant of the same
@@ -367,7 +392,6 @@ final class DINOv3Encoder {
                     return MPSMatrix(buffer: scratch, offset: 0,
                                      descriptor: MPSMatrixDescriptor(rows: d.outer, columns: d.inner, rowBytes: d.inner * elemBytes, dataType: actType))
                 }
-            }
             guard let stagedBuffer else {
                 throw MetalRuntime.RuntimeError.invalidTensorData
             }
@@ -418,19 +442,24 @@ final class DINOv3Encoder {
             }
         }
         func zeroCopyVector(_ name: String) throws -> (buffer: MTLBuffer, offset: Int) {
-            guard let zc = weights.zeroCopyBuffer(named: name, targetType: .float32, device: runtime.device) else {
+            guard let zc = weightSource.zeroCopyBuffer(named: name, in: weights, targetType: .float32, device: runtime.device) else {
                 throw MetalRuntime.RuntimeError.invalidTensorData
             }
             return zc
         }
 
         for layer in layers {
-            if !useZeroCopy {
+            // Staging path: stage this layer's 1D vector weights once per
+            // layer, then read the staged vecBuf for the whole layer.
+            // Zero-copy path: vectors bind straight from the pack mmap.
+            let vecBuf: MTLBuffer?
+            if weightSource.isZeroCopy {
+                vecBuf = nil
+            } else {
                 try stageVectorWeights(layer)
+                vecBuf = vecBufs[(vecBufIndex - 1) % vecBufs.count]
             }
-            let vecBuf = vecBufs.isEmpty ? nil : vecBufs[(vecBufIndex - 1) % vecBufs.count]
-
-            if useZeroCopy, let bufNorm, let slotKV, let bufQ {
+            if weightSource.isZeroCopy, let bufNorm, let slotKV, let bufQ {
                 var cb: MTLCommandBuffer
                 if let existing = pendingLayerCB {
                     cb = existing
@@ -549,6 +578,7 @@ final class DINOv3Encoder {
             }
 
             // Staging fallback (.pth / .fp32 / .mixed / zero-copy unavailable).
+            // `vecBuf` is non-nil exactly on this path (see loop head).
             guard let slotK, let slotV, let upOrAttnW, let chunkA, let vecBuf else {
                 throw MetalRuntime.RuntimeError.invalidTensorData
             }
@@ -866,8 +896,11 @@ final class DINOv3Encoder {
         enc.endEncoding()
     }
 
-    // Staging-path wrappers: bind the single staged vecBuf at the given
-    // byte offsets (zero-copy mode binds pack-mmap vectors directly).
+    // Staging-path call sites bind the staged vecBuf at a byte offset;
+    // zero-copy sites bind pack-mmap vectors directly. Both spell the
+    // same `(buffer, offset)` pair, so the canonical encoders above take
+    // the pair and these four shorthands only translate an offset into
+    // one. (The tuple encoders are the single implementation.)
     private func encodeLayerNorm(
         cb: MTLCommandBuffer,
         src: MTLBuffer,

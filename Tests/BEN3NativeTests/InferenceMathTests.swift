@@ -169,69 +169,44 @@ final class InferenceMathTests: XCTestCase {
 
     @available(macOS 15.0, *)
     func testStripPlansCoverFullOutputWithExactInteriorHalos() {
-        for count in [1, 2, 4, 8, 16] {
-            let (uniformHeight, plans) = DPTDecoder.makeStripPlans(stripCount: count)
-            XCTAssertEqual(plans.count, count)
-            var nextGlobalOutRow = 0
-            for (idx, plan) in plans.enumerated() {
-                XCTAssertGreaterThanOrEqual(plan.inputStartRow, 0)
-                XCTAssertLessThanOrEqual(plan.inputStartRow + uniformHeight, 256)
-                XCTAssertEqual(plan.inputStartRow * 4 + plan.validOutputStartRow, nextGlobalOutRow)
-                XCTAssertLessThanOrEqual(plan.validOutputStartRow + plan.validOutputHeight, uniformHeight * 4)
-                if idx > 0 {
-                    XCTAssertGreaterThanOrEqual(plan.validOutputStartRow, 12)
+        // The one builder, parameterized: (inputTotal, halo, outputScale)
+        // covers the 256-row dead builder the old code kept for tests,
+        // Fine (64 -> 256, halo 2), and Scale 2 (64 -> 128, halo 4).
+        for (inputTotal, halo, outputScale) in [(256, 3, 4), (64, 2, 4), (64, 4, 2)] {
+            for count in [1, 2, 4, 8, 16] {
+                let (uniformHeight, plans) = DPTDecoder.makeStripPlans(
+                    inputTotal: inputTotal, stripCount: count, halo: halo, outputScale: outputScale)
+                XCTAssertEqual(plans.count, count)
+                var nextGlobalOutRow = 0
+                for (idx, plan) in plans.enumerated() {
+                    XCTAssertGreaterThanOrEqual(plan.inputStart, 0)
+                    XCTAssertLessThanOrEqual(plan.inputStart + uniformHeight, inputTotal)
+                    XCTAssertEqual(plan.globalOutputStart, nextGlobalOutRow)
+                    XCTAssertEqual(plan.inputStart * outputScale + plan.validOutputStart, nextGlobalOutRow)
+                    XCTAssertLessThanOrEqual(plan.validOutputStart + plan.validOutputHeight, uniformHeight * outputScale)
+                    if idx > 0 {
+                        XCTAssertGreaterThanOrEqual(plan.validOutputStart, halo * outputScale)
+                    }
+                    if idx + 1 < count {
+                        let bottomHalo = uniformHeight * outputScale - (plan.validOutputStart + plan.validOutputHeight)
+                        XCTAssertGreaterThanOrEqual(bottomHalo, halo * outputScale)
+                    }
+                    nextGlobalOutRow += plan.validOutputHeight
                 }
-                if idx + 1 < count {
-                    let bottomHalo = uniformHeight * 4 - (plan.validOutputStartRow + plan.validOutputHeight)
-                    XCTAssertGreaterThanOrEqual(bottomHalo, 12)
-                }
-                nextGlobalOutRow += plan.validOutputHeight
+                XCTAssertEqual(nextGlobalOutRow, inputTotal * outputScale)
             }
-            XCTAssertEqual(nextGlobalOutRow, 1024)
         }
 
+        // Named builders stay as the production call sites use them.
         for count in [1, 2, 4, 8, 16] {
             let (uniformHeight64, plans) = DPTDecoder.makeFineStripPlans(stripCount: count)
-            XCTAssertEqual(plans.count, count)
-            var nextGlobalOutRow256 = 0
-            for (idx, plan) in plans.enumerated() {
-                XCTAssertGreaterThanOrEqual(plan.inputStartRow64, 0)
-                XCTAssertLessThanOrEqual(plan.inputStartRow64 + uniformHeight64, 64)
-                XCTAssertEqual(plan.globalOutputStartRow256, nextGlobalOutRow256)
-                XCTAssertEqual(plan.inputStartRow64 * 4 + plan.validOutputStartRow256, nextGlobalOutRow256)
-                XCTAssertLessThanOrEqual(plan.validOutputStartRow256 + plan.validOutputHeight256, uniformHeight64 * 4)
-                if idx > 0 {
-                    XCTAssertGreaterThanOrEqual(plan.validOutputStartRow256, 8)
-                }
-                if idx + 1 < count {
-                    let bottomHalo = uniformHeight64 * 4 - (plan.validOutputStartRow256 + plan.validOutputHeight256)
-                    XCTAssertGreaterThanOrEqual(bottomHalo, 8)
-                }
-                nextGlobalOutRow256 += plan.validOutputHeight256
-            }
-            XCTAssertEqual(nextGlobalOutRow256, 256)
+            XCTAssertEqual(uniformHeight64, DPTDecoder.makeStripPlans(inputTotal: 64, stripCount: count, halo: 2, outputScale: 4).uniformHeight)
+            XCTAssertEqual(plans, DPTDecoder.makeStripPlans(inputTotal: 64, stripCount: count, halo: 2, outputScale: 4).plans)
         }
-
         for count in [1, 2, 4, 8] {
             let (uniformHeight64, plans) = DPTDecoder.makeScale2StripPlans(stripCount: count)
-            XCTAssertEqual(plans.count, count)
-            var nextGlobalOutRow128 = 0
-            for (idx, plan) in plans.enumerated() {
-                XCTAssertGreaterThanOrEqual(plan.inputStartRow64, 0)
-                XCTAssertLessThanOrEqual(plan.inputStartRow64 + uniformHeight64, 64)
-                XCTAssertEqual(plan.globalOutputStartRow128, nextGlobalOutRow128)
-                XCTAssertEqual(plan.inputStartRow64 * 2 + plan.validOutputStartRow128, nextGlobalOutRow128)
-                XCTAssertLessThanOrEqual(plan.validOutputStartRow128 + plan.validOutputHeight128, uniformHeight64 * 2)
-                if idx > 0 {
-                    XCTAssertGreaterThanOrEqual(plan.validOutputStartRow128, 6)
-                }
-                if idx + 1 < count {
-                    let bottomHalo = uniformHeight64 * 2 - (plan.validOutputStartRow128 + plan.validOutputHeight128)
-                    XCTAssertGreaterThanOrEqual(bottomHalo, 6)
-                }
-                nextGlobalOutRow128 += plan.validOutputHeight128
-            }
-            XCTAssertEqual(nextGlobalOutRow128, 128)
+            XCTAssertEqual(uniformHeight64, DPTDecoder.makeStripPlans(inputTotal: 64, stripCount: count, halo: 4, outputScale: 2).uniformHeight)
+            XCTAssertEqual(plans, DPTDecoder.makeStripPlans(inputTotal: 64, stripCount: count, halo: 4, outputScale: 2).plans)
         }
 
         let (fineH64, finePlans) = DPTDecoder.makeFineStripPlans(stripCount: 16)
@@ -244,16 +219,16 @@ final class InferenceMathTests: XCTestCase {
                 )
                 XCTAssertEqual(subPlans.count, subCount)
                 for sub in subPlans {
-                    XCTAssertGreaterThanOrEqual(sub.localInputStartRow256, 0)
-                    XCTAssertLessThanOrEqual(sub.localInputStartRow256 + subH256, fineH256)
-                    XCTAssertEqual(sub.globalOutputStartRow1024, nextGlobal1024)
-                    XCTAssertEqual((finePlan.inputStartRow64 * 4 + sub.localInputStartRow256) * 4 + sub.validOutputStartRow1024, nextGlobal1024)
-                    XCTAssertLessThanOrEqual(sub.validOutputStartRow1024 + sub.validOutputHeight1024, subH256 * 4)
+                    XCTAssertGreaterThanOrEqual(sub.inputStart, 0)
+                    XCTAssertLessThanOrEqual(sub.inputStart + subH256, fineH256)
+                    XCTAssertEqual(sub.globalOutputStart, nextGlobal1024)
+                    XCTAssertEqual((finePlan.inputStart * 4 + sub.inputStart) * 4 + sub.validOutputStart, nextGlobal1024)
+                    XCTAssertLessThanOrEqual(sub.validOutputStart + sub.validOutputHeight, subH256 * 4)
                     let requiredTopHalo = min(12, nextGlobal1024)
-                    XCTAssertGreaterThanOrEqual(sub.validOutputStartRow1024, requiredTopHalo)
-                    let globalEnd1024 = nextGlobal1024 + sub.validOutputHeight1024
+                    XCTAssertGreaterThanOrEqual(sub.validOutputStart, requiredTopHalo)
+                    let globalEnd1024 = nextGlobal1024 + sub.validOutputHeight
                     let requiredBottomHalo = min(12, 1024 - globalEnd1024)
-                    let bottomHalo = subH256 * 4 - (sub.validOutputStartRow1024 + sub.validOutputHeight1024)
+                    let bottomHalo = subH256 * 4 - (sub.validOutputStart + sub.validOutputHeight)
                     XCTAssertGreaterThanOrEqual(bottomHalo, requiredBottomHalo)
                     nextGlobal1024 = globalEnd1024
                 }

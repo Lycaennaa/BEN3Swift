@@ -6,83 +6,101 @@ import Metal
 /// across DINOv3Encoder and DPTDecoder. Only the pipelines for the active
 /// precision are compiled; the rest stay nil and are never dispatched.
 final class MetalKernels {
+    /// The active precision's pipelines, one per `Kernel` case. Exclusive
+    /// kernels (FP16-only heads, FP32-only im2col) are separate cases, so a
+    /// pipeline for a precision this instance never compiles cannot exist.
+    private struct KernelSet {
+        var patchPackRGBA8: MTLComputePipelineState?
+        var quantizeFeaturesChI8: MTLComputePipelineState?
+        var layerNorm: MTLComputePipelineState?
+        var biasRoPE: MTLComputePipelineState?
+        var addBias: MTLComputePipelineState?
+        var flashAttn: MTLComputePipelineState?
+        var flashAttnHeads: MTLComputePipelineState?
+        var biasRoPEToHeads: MTLComputePipelineState?
+        var addBiasToHeads: MTLComputePipelineState?
+        var biasGelu: MTLComputePipelineState?
+        var biasLayerScaleResidual: MTLComputePipelineState?
+        var tokensToTex: MTLComputePipelineState?
+        var tokensI8ToTex: MTLComputePipelineState?
+        var texRelu: MTLComputePipelineState?
+        var texAdd: MTLComputePipelineState?
+        var texBilinear2x: MTLComputePipelineState?
+        var texPixelShuffleBias: MTLComputePipelineState?
+        var texCopyRows: MTLComputePipelineState?
+        var texMaskedChannelSum: MTLComputePipelineState?
+        var texHead1x1SigmoidU8: MTLComputePipelineState?
+        var texIm2Col: MTLComputePipelineState?
+        var nchwBiasReluToTex: MTLComputePipelineState?
+        var dequantizeGroup64I8: MTLComputePipelineState?
+        var texRCUSkipBilinearRelu: MTLComputePipelineState?
+        var texAdd3: MTLComputePipelineState?
+
+        init() {
+            patchPackRGBA8 = nil
+            quantizeFeaturesChI8 = nil
+            layerNorm = nil
+            biasRoPE = nil
+            addBias = nil
+            flashAttn = nil
+            flashAttnHeads = nil
+            biasRoPEToHeads = nil
+            addBiasToHeads = nil
+            biasGelu = nil
+            biasLayerScaleResidual = nil
+            tokensToTex = nil
+            tokensI8ToTex = nil
+            texRelu = nil
+            texAdd = nil
+            texBilinear2x = nil
+            texPixelShuffleBias = nil
+            texCopyRows = nil
+            texMaskedChannelSum = nil
+            texHead1x1SigmoidU8 = nil
+            texIm2Col = nil
+            nchwBiasReluToTex = nil
+            dequantizeGroup64I8 = nil
+            texRCUSkipBilinearRelu = nil
+            texAdd3 = nil
+        }
+    }
+
+    /// One row per pipeline: the MSL function names per precision and the
+    /// `KernelSet` field it fills. This table is the only place a kernel
+    /// name is written — the compile list and the bindings derive from it,
+    /// so a name cannot drift between the two.
+    private struct KernelEntry {
+        let fp16Name: String?
+        let fp32Name: String?
+        let bind: (inout KernelSet, MTLComputePipelineState) -> Void
+    }
+
+    /// The active precision's bound pipelines. Shared kernels are
+    /// non-optional; precision-exclusive kernels stay optional and are
+    /// only bound when this instance compiled them.
+    private let kernels: KernelSet
+
+    /// Set by init from `precision`. Dispatch sites read through the
+    /// accessors below, which select this precision's `KernelSet`.
     let isFP16Activation: Bool
-
-    let patchPackRGBA8F16: MTLComputePipelineState?
-    let patchPackRGBA8F32: MTLComputePipelineState?
-    let quantizeFeaturesChI8: MTLComputePipelineState?
-    let layerNormF16: MTLComputePipelineState?
-    let layerNormF32: MTLComputePipelineState?
-    let biasRoPEF16: MTLComputePipelineState?
-    let biasRoPEF32: MTLComputePipelineState?
-    let addBiasF16: MTLComputePipelineState?
-    let addBiasF32: MTLComputePipelineState?
-    let flashAttnF16: MTLComputePipelineState?
-    let flashAttnF32: MTLComputePipelineState?
-    let flashAttnHeadsF16: MTLComputePipelineState?
-    let biasRoPEToHeadsF16: MTLComputePipelineState?
-    let addBiasToHeadsF16: MTLComputePipelineState?
-    let biasGeluF16: MTLComputePipelineState?
-    let biasGeluF32: MTLComputePipelineState?
-    let biasLayerScaleResidualF16: MTLComputePipelineState?
-    let biasLayerScaleResidualF32: MTLComputePipelineState?
-
-    let tokensToTexF16: MTLComputePipelineState?
-    let tokensToTexF32: MTLComputePipelineState?
-    let tokensI8ToTexF16: MTLComputePipelineState?
-    let texReluF16: MTLComputePipelineState?
-    let texReluF32: MTLComputePipelineState?
-    let texAddF16: MTLComputePipelineState?
-    let texAddF32: MTLComputePipelineState?
-    let texBilinear2xF16: MTLComputePipelineState?
-    let texBilinear2xF32: MTLComputePipelineState?
-    let texPixelShuffleBiasF16: MTLComputePipelineState?
-    let texPixelShuffleBiasF32: MTLComputePipelineState?
-    let texCopyRowsF16: MTLComputePipelineState?
-    let texCopyRowsF32: MTLComputePipelineState?
-    let texMaskedChannelSumF16: MTLComputePipelineState?
-    let texMaskedChannelSumF32: MTLComputePipelineState?
-    let texHead1x1SigmoidU8F16: MTLComputePipelineState?
-    let texHead1x1SigmoidU8F32: MTLComputePipelineState?
-    let texIm2ColF32: MTLComputePipelineState?
-    let nchwBiasReluToTexF32: MTLComputePipelineState?
-    let dequantizeGroup64I8F16: MTLComputePipelineState?
-    let texRCUSkipBilinearReluF16: MTLComputePipelineState?
-    let texRCUSkipBilinearReluF32: MTLComputePipelineState?
-    let texAdd3F16: MTLComputePipelineState?
-    let texAdd3F32: MTLComputePipelineState?
-
     init(device: MTLDevice, precision: MetalRuntime.ComputePrecision) throws {
-        isFP16Activation = precision.isFP16Activation
         let useFP16 = precision.isFP16Activation
+        isFP16Activation = useFP16
         let library = try device.makeLibrary(source: Self.mslSource, options: nil)
-        let needed: [String] = useFP16 ? [
-            "patch_pack_rgba8_f16", "quantize_features_ch_i8", "layer_norm_f16",
-            "bias_rope_inplace_f16", "add_bias_inplace_f16", "flash_attn_f16",
-            "bias_gelu_inplace_f16", "bias_ls_residual_inplace_f16",
-            "bias_rope_to_heads_f16", "add_bias_to_heads_f16", "flash_attn_heads_f16", "tex_add_3_f16",
-            "tokens_to_tex_f16", "tokens_i8_to_tex_f16",
-            "tex_relu_f16", "tex_add_f16", "tex_bilinear_2x_f16",
-            "tex_pixel_shuffle_bias_f16", "tex_copy_rows_f16",
-            "tex_masked_channel_sum_f16", "tex_head1x1_sigmoid_u8_f16",
-            "tex_rcu_skip_bilinear_relu_f16", "dequantize_group64_i8_f16",
-        ] : [
-            "patch_pack_rgba8_f32", "layer_norm_f32", "bias_rope_inplace_f32",
-            "add_bias_inplace_f32", "flash_attn_f32", "bias_gelu_inplace_f32",
-            "bias_ls_residual_inplace_f32", "tokens_to_tex_f32",
-            "tex_relu_f32", "tex_add_f32", "tex_add_3_f32", "tex_bilinear_2x_f32",
-            "tex_pixel_shuffle_bias_f32", "tex_copy_rows_f32",
-            "tex_masked_channel_sum_f32", "tex_head1x1_sigmoid_u8_f32",
-            "tex_im2col_f32", "nchw_bias_relu_to_tex_f32",
-            "tex_rcu_skip_bilinear_relu_f32",
-        ]
         let archive = Self.loadBinaryArchive(device: device, precision: precision)
-        var byName: [String: MTLComputePipelineState] = [:]
-        let byNameLock = NSLock()
+
+        // Compile every name the table names for this precision, in
+        // parallel. A missing function or failed pipeline creation is
+        let jobs: [(KernelEntry, String)] = Self.kernelTable.compactMap { entry in
+            guard let name = useFP16 ? entry.fp16Name : entry.fp32Name else { return nil }
+            return (entry, name)
+        }
+        var results: [(KernelEntry, String, MTLComputePipelineState)] = []
+        let resultsLock = NSLock()
         var firstError: Error?
         let errorLock = NSLock()
-        DispatchQueue.concurrentPerform(iterations: needed.count) { index in
-            let name = needed[index]
+        DispatchQueue.concurrentPerform(iterations: jobs.count) { index in
+            let (entry, name) = jobs[index]
             guard let fn = library.makeFunction(name: name) else {
                 errorLock.lock()
                 if firstError == nil {
@@ -96,9 +114,9 @@ final class MetalKernels {
             if let archive { descriptor.binaryArchives = [archive] }
             do {
                 let (pso, _) = try device.makeComputePipelineState(descriptor: descriptor, options: [])
-                byNameLock.lock()
-                byName[name] = pso
-                byNameLock.unlock()
+                resultsLock.lock()
+                results.append((entry, name, pso))
+                resultsLock.unlock()
             } catch {
                 errorLock.lock()
                 if firstError == nil { firstError = error }
@@ -107,82 +125,146 @@ final class MetalKernels {
         }
         if let firstError { throw firstError }
         if archive == nil {
-            Self.saveBinaryArchive(device: device, library: library, names: needed, precision: precision)
+            Self.saveBinaryArchive(device: device, library: library,
+                                   names: jobs.map(\.1), precision: precision)
         }
-        patchPackRGBA8F16 = byName["patch_pack_rgba8_f16"]
-        patchPackRGBA8F32 = byName["patch_pack_rgba8_f32"]
-        quantizeFeaturesChI8 = byName["quantize_features_ch_i8"]
-        layerNormF16 = byName["layer_norm_f16"]
-        layerNormF32 = byName["layer_norm_f32"]
-        biasRoPEF16 = byName["bias_rope_inplace_f16"]
-        biasRoPEF32 = byName["bias_rope_inplace_f32"]
-        addBiasF16 = byName["add_bias_inplace_f16"]
-        addBiasF32 = byName["add_bias_inplace_f32"]
-        texAdd3F16 = byName["tex_add_3_f16"]
-        texAdd3F32 = byName["tex_add_3_f32"]
-        flashAttnF16 = byName["flash_attn_f16"]
-        flashAttnF32 = byName["flash_attn_f32"]
-        flashAttnHeadsF16 = byName["flash_attn_heads_f16"]
-        biasRoPEToHeadsF16 = byName["bias_rope_to_heads_f16"]
-        addBiasToHeadsF16 = byName["add_bias_to_heads_f16"]
-        biasGeluF16 = byName["bias_gelu_inplace_f16"]
-        biasGeluF32 = byName["bias_gelu_inplace_f32"]
-        biasLayerScaleResidualF16 = byName["bias_ls_residual_inplace_f16"]
-        biasLayerScaleResidualF32 = byName["bias_ls_residual_inplace_f32"]
-        tokensToTexF16 = byName["tokens_to_tex_f16"]
-        tokensToTexF32 = byName["tokens_to_tex_f32"]
-        tokensI8ToTexF16 = byName["tokens_i8_to_tex_f16"]
-        texReluF16 = byName["tex_relu_f16"]
-        texReluF32 = byName["tex_relu_f32"]
-        texAddF16 = byName["tex_add_f16"]
-        texAddF32 = byName["tex_add_f32"]
-        texBilinear2xF16 = byName["tex_bilinear_2x_f16"]
-        texBilinear2xF32 = byName["tex_bilinear_2x_f32"]
-        texPixelShuffleBiasF16 = byName["tex_pixel_shuffle_bias_f16"]
-        texPixelShuffleBiasF32 = byName["tex_pixel_shuffle_bias_f32"]
-        texCopyRowsF16 = byName["tex_copy_rows_f16"]
-        texCopyRowsF32 = byName["tex_copy_rows_f32"]
-        texMaskedChannelSumF16 = byName["tex_masked_channel_sum_f16"]
-        texMaskedChannelSumF32 = byName["tex_masked_channel_sum_f32"]
-        texHead1x1SigmoidU8F16 = byName["tex_head1x1_sigmoid_u8_f16"]
-        texHead1x1SigmoidU8F32 = byName["tex_head1x1_sigmoid_u8_f32"]
-        texIm2ColF32 = byName["tex_im2col_f32"]
-        nchwBiasReluToTexF32 = byName["nchw_bias_relu_to_tex_f32"]
-        dequantizeGroup64I8F16 = byName["dequantize_group64_i8_f16"]
-        texRCUSkipBilinearReluF16 = byName["tex_rcu_skip_bilinear_relu_f16"]
-        texRCUSkipBilinearReluF32 = byName["tex_rcu_skip_bilinear_relu_f32"]
+
+        // Build the set from the table alone: start all-nil, then bind
+        // every compiled result through its row's `bind`. A kernel is
+        // present exactly when the table names it for this precision;
+        // there is no second roster to keep in sync.
+        var kernels = KernelSet()
+        for (entry, _, pso) in results {
+            entry.bind(&kernels, pso)
+        }
+        // Shared kernels must be bound for every precision. Exclusive
+        // kernels stay nil when this instance never compiled them.
+        guard let patchPackRGBA8 = kernels.patchPackRGBA8,
+              let layerNorm = kernels.layerNorm,
+              let biasRoPE = kernels.biasRoPE,
+              let addBias = kernels.addBias,
+              let flashAttn = kernels.flashAttn,
+              let biasGelu = kernels.biasGelu,
+              let biasLayerScaleResidual = kernels.biasLayerScaleResidual,
+              let tokensToTex = kernels.tokensToTex,
+              let texRelu = kernels.texRelu,
+              let texAdd = kernels.texAdd,
+              let texBilinear2x = kernels.texBilinear2x,
+              let texPixelShuffleBias = kernels.texPixelShuffleBias,
+              let texCopyRows = kernels.texCopyRows,
+              let texMaskedChannelSum = kernels.texMaskedChannelSum,
+              let texHead1x1SigmoidU8 = kernels.texHead1x1SigmoidU8,
+              let texRCUSkipBilinearRelu = kernels.texRCUSkipBilinearRelu,
+              let texAdd3 = kernels.texAdd3 else {
+            throw MetalRuntime.RuntimeError.gpuExecutionFailed("Metal kernel table did not bind every shared pipeline for this precision.")
+        }
+        kernels.patchPackRGBA8 = patchPackRGBA8
+        kernels.layerNorm = layerNorm
+        kernels.biasRoPE = biasRoPE
+        kernels.addBias = addBias
+        kernels.flashAttn = flashAttn
+        kernels.biasGelu = biasGelu
+        kernels.biasLayerScaleResidual = biasLayerScaleResidual
+        kernels.tokensToTex = tokensToTex
+        kernels.texRelu = texRelu
+        kernels.texAdd = texAdd
+        kernels.texBilinear2x = texBilinear2x
+        kernels.texPixelShuffleBias = texPixelShuffleBias
+        kernels.texCopyRows = texCopyRows
+        kernels.texMaskedChannelSum = texMaskedChannelSum
+        kernels.texHead1x1SigmoidU8 = texHead1x1SigmoidU8
+        kernels.texRCUSkipBilinearRelu = texRCUSkipBilinearRelu
+        kernels.texAdd3 = texAdd3
+        self.kernels = kernels
     }
 
-    private func require(_ pso: MTLComputePipelineState?, _ name: String) -> MTLComputePipelineState {
-        guard let pso else { fatalError("Metal kernel \(name) was not compiled for this precision") }
+
+    private static let kernelTable: [KernelEntry] = [
+        KernelEntry(fp16Name: "patch_pack_rgba8_f16", fp32Name: "patch_pack_rgba8_f32", bind: { $0.patchPackRGBA8 = $1 }),
+        KernelEntry(fp16Name: "quantize_features_ch_i8", fp32Name: nil, bind: { $0.quantizeFeaturesChI8 = $1 }),
+        KernelEntry(fp16Name: "layer_norm_f16", fp32Name: "layer_norm_f32", bind: { $0.layerNorm = $1 }),
+        KernelEntry(fp16Name: "bias_rope_inplace_f16", fp32Name: "bias_rope_inplace_f32", bind: { $0.biasRoPE = $1 }),
+        KernelEntry(fp16Name: "add_bias_inplace_f16", fp32Name: "add_bias_inplace_f32", bind: { $0.addBias = $1 }),
+        KernelEntry(fp16Name: "flash_attn_f16", fp32Name: "flash_attn_f32", bind: { $0.flashAttn = $1 }),
+        KernelEntry(fp16Name: "flash_attn_heads_f16", fp32Name: nil, bind: { $0.flashAttnHeads = $1 }),
+        KernelEntry(fp16Name: "bias_rope_to_heads_f16", fp32Name: nil, bind: { $0.biasRoPEToHeads = $1 }),
+        KernelEntry(fp16Name: "add_bias_to_heads_f16", fp32Name: nil, bind: { $0.addBiasToHeads = $1 }),
+        KernelEntry(fp16Name: "bias_gelu_inplace_f16", fp32Name: "bias_gelu_inplace_f32", bind: { $0.biasGelu = $1 }),
+        KernelEntry(fp16Name: "bias_ls_residual_inplace_f16", fp32Name: "bias_ls_residual_inplace_f32", bind: { $0.biasLayerScaleResidual = $1 }),
+        KernelEntry(fp16Name: "tokens_to_tex_f16", fp32Name: "tokens_to_tex_f32", bind: { $0.tokensToTex = $1 }),
+        KernelEntry(fp16Name: "tokens_i8_to_tex_f16", fp32Name: nil, bind: { $0.tokensI8ToTex = $1 }),
+        KernelEntry(fp16Name: "tex_relu_f16", fp32Name: "tex_relu_f32", bind: { $0.texRelu = $1 }),
+        KernelEntry(fp16Name: "tex_add_f16", fp32Name: "tex_add_f32", bind: { $0.texAdd = $1 }),
+        KernelEntry(fp16Name: "tex_bilinear_2x_f16", fp32Name: "tex_bilinear_2x_f32", bind: { $0.texBilinear2x = $1 }),
+        KernelEntry(fp16Name: "tex_pixel_shuffle_bias_f16", fp32Name: "tex_pixel_shuffle_bias_f32", bind: { $0.texPixelShuffleBias = $1 }),
+        KernelEntry(fp16Name: "tex_copy_rows_f16", fp32Name: "tex_copy_rows_f32", bind: { $0.texCopyRows = $1 }),
+        KernelEntry(fp16Name: "tex_masked_channel_sum_f16", fp32Name: "tex_masked_channel_sum_f32", bind: { $0.texMaskedChannelSum = $1 }),
+        KernelEntry(fp16Name: "tex_head1x1_sigmoid_u8_f16", fp32Name: "tex_head1x1_sigmoid_u8_f32", bind: { $0.texHead1x1SigmoidU8 = $1 }),
+        KernelEntry(fp16Name: nil, fp32Name: "tex_im2col_f32", bind: { $0.texIm2Col = $1 }),
+        KernelEntry(fp16Name: nil, fp32Name: "nchw_bias_relu_to_tex_f32", bind: { $0.nchwBiasReluToTex = $1 }),
+        KernelEntry(fp16Name: "dequantize_group64_i8_f16", fp32Name: nil, bind: { $0.dequantizeGroup64I8 = $1 }),
+        KernelEntry(fp16Name: "tex_rcu_skip_bilinear_relu_f16", fp32Name: "tex_rcu_skip_bilinear_relu_f32", bind: { $0.texRCUSkipBilinearRelu = $1 }),
+        KernelEntry(fp16Name: "tex_add_3_f16", fp32Name: "tex_add_3_f32", bind: { $0.texAdd3 = $1 }),
+    ]
+
+    // MARK: - Precision accessors
+    //
+    // All fields are optional in `KernelSet` because the set is built by
+    // binding from `kernelTable`; init verifies every shared kernel is
+    // bound before storing the set, so `required` below is an internal
+    // invariant guard, not a fallback. Exclusive kernels are bound only
+    // for their owning precision; `exclusive` precondition-fails on the
+    // wrong precision, which init's throwing compile makes unreachable
+    // on the owning path (FP16-only heads, FP32-only im2col fallback).
+
+    var patchPackRGBA8: MTLComputePipelineState { required(kernels.patchPackRGBA8, "patch_pack_rgba8") }
+    var quantizeFeaturesChI8PSO: MTLComputePipelineState { exclusive(kernels.quantizeFeaturesChI8, "quantize_features_ch_i8") }
+    var layerNorm: MTLComputePipelineState { required(kernels.layerNorm, "layer_norm") }
+    var biasRoPE: MTLComputePipelineState { required(kernels.biasRoPE, "bias_rope_inplace") }
+    var addBias: MTLComputePipelineState { required(kernels.addBias, "add_bias_inplace") }
+    var flashAttn: MTLComputePipelineState { required(kernels.flashAttn, "flash_attn") }
+    var flashAttnHeads: MTLComputePipelineState { exclusive(kernels.flashAttnHeads, "flash_attn_heads_f16") }
+    var biasRoPEToHeads: MTLComputePipelineState { exclusive(kernels.biasRoPEToHeads, "bias_rope_to_heads_f16") }
+    var addBiasToHeads: MTLComputePipelineState { exclusive(kernels.addBiasToHeads, "add_bias_to_heads_f16") }
+    var biasGelu: MTLComputePipelineState { required(kernels.biasGelu, "bias_gelu_inplace") }
+    var biasLayerScaleResidual: MTLComputePipelineState { required(kernels.biasLayerScaleResidual, "bias_ls_residual_inplace") }
+    var tokensToTex: MTLComputePipelineState { required(kernels.tokensToTex, "tokens_to_tex") }
+    var tokensI8ToTex: MTLComputePipelineState { exclusive(kernels.tokensI8ToTex, "tokens_i8_to_tex_f16") }
+    var texRelu: MTLComputePipelineState { required(kernels.texRelu, "tex_relu") }
+    var texAdd: MTLComputePipelineState { required(kernels.texAdd, "tex_add") }
+    var texBilinear2x: MTLComputePipelineState { required(kernels.texBilinear2x, "tex_bilinear_2x") }
+    var texPixelShuffleBias: MTLComputePipelineState { required(kernels.texPixelShuffleBias, "tex_pixel_shuffle_bias") }
+    var texCopyRows: MTLComputePipelineState { required(kernels.texCopyRows, "tex_copy_rows") }
+    var texMaskedChannelSum: MTLComputePipelineState { required(kernels.texMaskedChannelSum, "tex_masked_channel_sum") }
+    var texHead1x1SigmoidU8: MTLComputePipelineState { required(kernels.texHead1x1SigmoidU8, "tex_head1x1_sigmoid_u8") }
+    var texIm2Col: MTLComputePipelineState { exclusive(kernels.texIm2Col, "tex_im2col_f32") }
+    var nchwBiasReluToTex: MTLComputePipelineState { exclusive(kernels.nchwBiasReluToTex, "nchw_bias_relu_to_tex_f32") }
+    var dequantizeGroup64I8: MTLComputePipelineState { exclusive(kernels.dequantizeGroup64I8, "dequantize_group64_i8_f16") }
+    var texRCUSkipBilinearRelu: MTLComputePipelineState { required(kernels.texRCUSkipBilinearRelu, "tex_rcu_skip_bilinear_relu") }
+    var texAdd3: MTLComputePipelineState { required(kernels.texAdd3, "tex_add_3") }
+
+    private func exclusive(
+        _ pso: MTLComputePipelineState?, _ name: String
+    ) -> MTLComputePipelineState {
+        guard let pso else {
+            // init compiles and binds every exclusive row for its precision,
+            // so nil here means dispatch reached a precision-exclusive kernel
+            // on the wrong precision — an internal invariant violation.
+            preconditionFailure("Metal kernel \(name) was not compiled for this precision")
+        }
         return pso
     }
 
-    var patchPackRGBA8: MTLComputePipelineState { require(isFP16Activation ? patchPackRGBA8F16 : patchPackRGBA8F32, "patch_pack_rgba8") }
-    var quantizeFeaturesChI8PSO: MTLComputePipelineState { require(quantizeFeaturesChI8, "quantize_features_ch_i8") }
-    var layerNorm: MTLComputePipelineState { require(isFP16Activation ? layerNormF16 : layerNormF32, "layer_norm") }
-    var biasRoPE: MTLComputePipelineState { require(isFP16Activation ? biasRoPEF16 : biasRoPEF32, "bias_rope_inplace") }
-    var addBias: MTLComputePipelineState { require(isFP16Activation ? addBiasF16 : addBiasF32, "add_bias_inplace") }
-    var flashAttn: MTLComputePipelineState { require(isFP16Activation ? flashAttnF16 : flashAttnF32, "flash_attn") }
-    var flashAttnHeads: MTLComputePipelineState { require(flashAttnHeadsF16, "flash_attn_heads_f16") }
-    var biasRoPEToHeads: MTLComputePipelineState { require(biasRoPEToHeadsF16, "bias_rope_to_heads_f16") }
-    var addBiasToHeads: MTLComputePipelineState { require(addBiasToHeadsF16, "add_bias_to_heads_f16") }
-    var biasGelu: MTLComputePipelineState { require(isFP16Activation ? biasGeluF16 : biasGeluF32, "bias_gelu_inplace") }
-    var biasLayerScaleResidual: MTLComputePipelineState { require(isFP16Activation ? biasLayerScaleResidualF16 : biasLayerScaleResidualF32, "bias_ls_residual_inplace") }
-    var tokensToTex: MTLComputePipelineState { require(isFP16Activation ? tokensToTexF16 : tokensToTexF32, "tokens_to_tex") }
-    var tokensI8ToTex: MTLComputePipelineState { require(tokensI8ToTexF16, "tokens_i8_to_tex") }
-    var texRelu: MTLComputePipelineState { require(isFP16Activation ? texReluF16 : texReluF32, "tex_relu") }
-    var texAdd: MTLComputePipelineState { require(isFP16Activation ? texAddF16 : texAddF32, "tex_add") }
-    var texBilinear2x: MTLComputePipelineState { require(isFP16Activation ? texBilinear2xF16 : texBilinear2xF32, "tex_bilinear_2x") }
-    var texPixelShuffleBias: MTLComputePipelineState { require(isFP16Activation ? texPixelShuffleBiasF16 : texPixelShuffleBiasF32, "tex_pixel_shuffle_bias") }
-    var texCopyRows: MTLComputePipelineState { require(isFP16Activation ? texCopyRowsF16 : texCopyRowsF32, "tex_copy_rows") }
-    var texMaskedChannelSum: MTLComputePipelineState { require(isFP16Activation ? texMaskedChannelSumF16 : texMaskedChannelSumF32, "tex_masked_channel_sum") }
-    var texAdd3: MTLComputePipelineState { require(isFP16Activation ? texAdd3F16 : texAdd3F32, "tex_add_3") }
-    var texHead1x1SigmoidU8: MTLComputePipelineState { require(isFP16Activation ? texHead1x1SigmoidU8F16 : texHead1x1SigmoidU8F32, "tex_head1x1_sigmoid_u8") }
-    var texIm2Col: MTLComputePipelineState { require(texIm2ColF32, "tex_im2col_f32") }
-    var nchwBiasReluToTex: MTLComputePipelineState { require(nchwBiasReluToTexF32, "nchw_bias_relu_to_tex_f32") }
-    var dequantizeGroup64I8: MTLComputePipelineState { require(dequantizeGroup64I8F16, "dequantize_group64_i8_f16") }
-    var texRCUSkipBilinearRelu: MTLComputePipelineState { require(isFP16Activation ? texRCUSkipBilinearReluF16 : texRCUSkipBilinearReluF32, "tex_rcu_skip_bilinear_relu") }
+    /// Shared-kernel unwrap. init guards every shared field before the
+    /// set is stored, so nil here is an internal invariant violation.
+    private func required(
+        _ pso: MTLComputePipelineState?, _ name: String
+    ) -> MTLComputePipelineState {
+        guard let pso else {
+            preconditionFailure("Metal kernel \(name) was not bound for this precision")
+        }
+        return pso
+    }
 
     // MARK: - Disk Binary Archive Cache (best-effort; failures fall back to JIT)
 
