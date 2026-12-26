@@ -263,19 +263,16 @@ public final class BEN3Engine {
         let totalFrames = sessions.reduce(0) { $0 + $1.0.frameDelays.count }
         if totalFrames == 1, let (session, outputURL) = sessions.first {
             let start = CFAbsoluteTimeGetCurrent()
-            // For cutouts, decode the full-resolution frame in the
-            // background right after the 1024x1024 model input is
-            // ready, so the ~150 ms 12 MP JPEG decode overlaps GPU
-            // inference instead of running serially after it.
-            let decodeQueue = DispatchQueue(label: "ben3.fullres-decode", qos: .userInitiated)
-            let decodeGroup = DispatchGroup()
-            var fullRes: Result<FullResolutionFrame, Error>?
-            let shouldPrefetchFullRes = mode.isCutout
-            defer { decodeGroup.wait() }
+            // Keep the full-resolution decode out of the GPU phase: build
+            // the mask inside an autoreleasepool so weights, runtime,
+            // encoder, decoder, and features are released (and scratch
+            // heaps purged) before writer.appendFrame allocates the
+            // ~48 MiB 12 MP RGBA8 frame. ~150 ms serial decode is cheaper
+            // than the peak-RAM cost of overlapping it with inference.
             var outW: Int = 0
             var outH: Int = 0
             let writer = try FrameOutputWriter(outputURL: outputURL, frameCount: 1, mode: mode)
-            try autoreleasepool {
+            let mask1024: Data = try autoreleasepool {
                 let weights = try BEN3WeightStore(url: checkpointURL)
                 try weights.validatePrecision(precision)
                 weights.beginPageCachePrefetch()
@@ -283,35 +280,22 @@ public final class BEN3Engine {
                 var features = try autoreleasepool { () throws -> [DINOv3Encoder.Feature] in
                     let encoder = try DINOv3Encoder(runtime: runtime, weights: weights)
                     var image: PreparedRGBA8Image? = try takeFirstFrame()
-                    if shouldPrefetchFullRes {
-                        decodeGroup.enter()
-                        decodeQueue.async {
-                            defer { decodeGroup.leave() }
-                            fullRes = Result { try session.decodeFullResolutionRGBA8(frameIndex: 0) }
-                        }
-                    }
                     return try encoder.run(consumingImage: &image, weights: weights)
                 }
                 // Single-frame fast path: head overrides are animated-only,
                 // so the classifier decides here regardless of the flag.
                 let decoder = try DPTDecoder(runtime: runtime, weights: weights, convCacheEnabled: false)
-                let mask1024 = try decoder.runMaskBytes(features: &features)
+                let mask = try decoder.runMaskBytes(features: &features)
                 runtime.purgeScratchHeaps()
-                var predecoded: FullResolutionFrame? = nil
-                if shouldPrefetchFullRes {
-                    decodeGroup.wait()
-                    if let taken = fullRes { predecoded = try taken.get() }
-                    fullRes = nil
-                }
-                let (w, h) = try writer.appendFrame(
-                    mask1024: mask1024,
-                    session: session,
-                    frameIndex: 0,
-                    duration: session.frameDelays[0],
-                    predecodedSource: predecoded
-                )
-                outW = w; outH = h
+                return mask
             }
+            let (w, h) = try writer.appendFrame(
+                mask1024: mask1024,
+                session: session,
+                frameIndex: 0,
+                duration: session.frameDelays[0]
+            )
+            outW = w; outH = h
             try writer.finish()
             return [BEN3ProcessResult(
                 frameCount: 1,
@@ -446,42 +430,32 @@ public final class BEN3Engine {
             outputQueue.sync {}
             if let error = outputError { throw error }
         }
-        // Single-frame warm cutout (e.g. `serve`): overlap full-res decode behind GPU inference.
+        // Single-frame warm cutout (e.g. `serve`): run GPU inference first
+        // and purge scratch heaps before the full-resolution decode, so
+        // the 12 MP frame never coexists with GPU scratch state. The
+        // serial decode costs ~150 ms but keeps peak RAM ~100 MB lower.
         if frameCount == 1, mode.isCutout, !temporalConsistency, !cleanupActive {
-            let decodeQueue = DispatchQueue(label: "ben3.fullres-decode", qos: .userInitiated)
-            let decodeGroup = DispatchGroup()
-            var fullRes: Result<FullResolutionFrame, Error>?
-            defer { decodeGroup.wait() }
-            try autoreleasepool {
+            let mask1024: Data = try autoreleasepool {
                 let prepared0: PreparedRGBA8Image
                 if let prefetched = prefetchedFirstFrame {
                     prepared0 = try prefetched()
                 } else {
                     prepared0 = try session.prepareRGBA8(frameIndex: 0)
                 }
-                decodeGroup.enter()
-                decodeQueue.async {
-                    defer { decodeGroup.leave() }
-                    fullRes = Result { try session.decodeFullResolutionRGBA8(frameIndex: 0) }
-                }
-                let mask1024 = try inferFrameMask(
+                let mask = try inferFrameMask(
                     session: session,
                     frameIndex: 0,
                     prefetchedFirstFrame: { prepared0 },
                     headOverride: effectiveHeadOverride
                 )
                 runtime.purgeScratchHeaps()
-                decodeGroup.wait()
-                var predecoded: FullResolutionFrame? = nil
-                if let taken = fullRes { predecoded = try taken.get() }
-                fullRes = nil
-                let (w, h) = try writer.appendFrame(
-                    mask1024: mask1024, session: session, frameIndex: 0,
-                    duration: session.frameDelays[0],
-                    predecodedSource: predecoded
-                )
-                finalWidth = w; finalHeight = h
+                return mask
             }
+            let (w, h) = try writer.appendFrame(
+                mask1024: mask1024, session: session, frameIndex: 0,
+                duration: session.frameDelays[0]
+            )
+            finalWidth = w; finalHeight = h
             try writer.finish()
             return BEN3ProcessResult(
                 frameCount: 1,

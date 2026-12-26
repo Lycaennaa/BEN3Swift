@@ -596,9 +596,10 @@ final class DPTWeightPreparer {
         let conv = MPSCNNConvolution(device: runtime.device, weights: ds)
         conv.edgeMode = .zero
         conv.offset = MPSOffset(x: 0, y: 0, z: 0)
-        // FP16 accumulators are ~25-31% faster on M1 Pro; restrict to narrow
-        // high-resolution Tail convs (cin <= 128) where RMSE impact is <0.00002.
-        conv.accumulatorPrecisionOption = (runtime.precision.isFP16Activation && cin <= 128) ? .half : .float
+        // FP16 accumulators are ~25-31% faster on M1 Pro; restrict to
+        // high-resolution Tail convs (cin <= 256) where visual parity stays
+        // within the 0.0025 / 98.5% gate.
+        conv.accumulatorPrecisionOption = (runtime.precision.isFP16Activation && cin <= 256) ? .half : .float
         return PreparedConv(
             cout: cout, cin: cin, kernelSize: k, stride: stride, pad: pad, applyRelu: applyRelu,
             mpsConv: conv, fp32Weight: nil, fp32Bias: biasBuf, fp16Weight: weightBuffer)

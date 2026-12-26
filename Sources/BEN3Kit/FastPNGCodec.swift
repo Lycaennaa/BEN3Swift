@@ -197,28 +197,35 @@ enum FastPNGCodec {
         return out
     }
 
-    /// Filters rows `[yStart, yEnd)` on the fly into a per-stripe buffer and
-    /// deflates them as one raw-deflate stripe. Non-final stripes end with
-    /// `Z_SYNC_FLUSH` so the stream stays byte-aligned for concatenation.
+    /// Filters rows `[yStart, yEnd)` in 64-row blocks and deflates them as
+    /// one raw-deflate stripe, streaming output into a growing `Data`
+    /// through a 64 KiB chunk buffer. Per-worker scratch is therefore
+    /// ~1 MiB (64 rows) + 64 KiB regardless of stripe size, instead of a
+    /// full-stripe `deflateBound` allocation. Non-final stripes end with
+    /// `Z_SYNC_FLUSH` so the stream stays byte-aligned for concatenation;
+    /// the Adler-32 is accumulated incrementally across row blocks.
     private static func deflateStripe(
         pixels: UnsafePointer<UInt8>, width: Int, yStart: Int, yEnd: Int,
         inBpp: Int, outBpp: Int, level: Int32
     ) throws -> (Data, UInt32) {
         let rowStride = 1 + width * outBpp
-        let filteredSize = (yEnd - yStart) * rowStride
+        let totalRows = yEnd - yStart
+        guard totalRows > 0 else { throw CodecError.compressionFailed }
+        // 64 rows ≈ 1 MiB of filtered scratch at 12 MP (16 KiB/row).
+        let rowsPerBlock = min(64, totalRows)
+        let filteredSize = rowsPerBlock * rowStride
         guard let filtered = malloc(filteredSize) else {
             throw CodecError.compressionFailed
         }
         defer { free(filtered) }
-        filterRows(
-            pixels: pixels, dst: filtered.assumingMemoryBound(to: UInt8.self),
-            width: width, yStart: yStart, yEnd: yEnd,
-            inBpp: inBpp, outBpp: outBpp, rowStride: rowStride
-        )
         let filteredPtr = filtered.assumingMemoryBound(to: UInt8.self)
-        let adler = UInt32(truncatingIfNeeded: zlib.adler32_z(
-            1, UnsafeRawPointer(filteredPtr).assumingMemoryBound(to: Bytef.self), filteredSize
-        ))
+
+        let outputCapacity = 64 * 1024
+        guard let outBuf = malloc(outputCapacity) else {
+            throw CodecError.compressionFailed
+        }
+        defer { free(outBuf) }
+        let outBase = outBuf.assumingMemoryBound(to: UInt8.self)
 
         var strm = z_stream()
         strm.zalloc = nil
@@ -230,61 +237,71 @@ enum FastPNGCodec {
         )
         guard initResult == Z_OK else { throw CodecError.compressionFailed }
         defer { deflateEnd(&strm) }
-        // `deflateBound` + slack: the sync-flush loop needs room for
-        // the trailing empty stored block marker.
-        let outCapacity = Int(deflateBound(&strm, UInt(filteredSize))) + 64
-        guard outCapacity > 0, let outPtr = malloc(outCapacity) else {
+
+        var out = Data()
+        var outUsed = 0
+        func flushOutputBuffer() {
+            out.append(outBase, count: outUsed)
+            outUsed = 0
+        }
+        var adler: UInt32 = 1
+        var y = yStart
+        while y < yEnd {
+            let blockEnd = min(y + rowsPerBlock, yEnd)
+            let blockSize = (blockEnd - y) * rowStride
+            filterRows(
+                pixels: pixels, dst: filteredPtr, width: width,
+                yStart: y, yEnd: blockEnd,
+                inBpp: inBpp, outBpp: outBpp, rowStride: rowStride
+            )
+            adler = UInt32(truncatingIfNeeded: zlib.adler32_z(
+                UInt(adler), UnsafeRawPointer(filteredPtr).assumingMemoryBound(to: Bytef.self), blockSize
+            ))
+            // Feed the block with Z_NO_FLUSH, chunking output into the
+            // 64 KiB buffer (appended to `out` as it fills).
+            strm.next_in = filteredPtr
+            strm.avail_in = UInt32(blockSize)
+            while strm.avail_in > 0 {
+                let beforeIn = strm.avail_in
+                strm.next_out = outBase.advanced(by: outUsed)
+                strm.avail_out = UInt32(outputCapacity - outUsed)
+                guard deflate(&strm, Z_NO_FLUSH) == Z_OK else {
+                    throw CodecError.compressionFailed
+                }
+                let made = (outputCapacity - outUsed) - Int(strm.avail_out)
+                outUsed += made
+                if outUsed == outputCapacity { flushOutputBuffer() }
+                guard strm.avail_in < beforeIn || made > 0 else {
+                    throw CodecError.compressionFailed
+                }
+            }
+            if blockEnd == yEnd {
+                // Flush the pending block and emit the sync marker.
+                // 8192-byte flush chunks: a large single flush call
+                // emits the pending block but leaves the empty stored
+                // block marker stranded in the bit buffer. Continue
+                // until a call makes no progress.
+                while true {
+                    let avail = UInt32(min(8192, outputCapacity - outUsed))
+                    strm.next_out = outBase.advanced(by: outUsed)
+                    strm.avail_out = avail
+                    let ret = deflate(&strm, Z_SYNC_FLUSH)
+                    guard ret == Z_OK || ret == Z_BUF_ERROR else {
+                        throw CodecError.compressionFailed
+                    }
+                    let made = Int(avail) - Int(strm.avail_out)
+                    outUsed += made
+                    if outUsed == outputCapacity { flushOutputBuffer() }
+                    if made == 0 { break }
+                }
+            }
+            y = blockEnd
+        }
+        if outUsed > 0 { flushOutputBuffer() }
+        guard strm.avail_in == 0, !out.isEmpty else {
             throw CodecError.compressionFailed
         }
-        defer { free(outPtr) }
-        let outBound = outPtr.assumingMemoryBound(to: UInt8.self)
-        // Every stripe ends with Z_SYNC_FLUSH, never Z_FINISH:
-        // deflate() with Z_FINISH and avail_in == 0 returns
-        // Z_BUF_ERROR after emitting all data blocks and defers
-        // the final empty block. `encodeZlibImage` appends a
-        // `03 00` (BFINAL=1 empty stored block) after the last
-        // stripe instead. Sync-flush output chunks must be
-        // small (8192): a large single flush call emits the
-        // pending block but leaves the empty stored block
-        // marker stranded in the bit buffer (the next call
-        // then reports Z_BUF_ERROR with no progress).
-        let chunkSize = min(8192, outCapacity)
-        var produced = 0
-        strm.next_in = filteredPtr
-        strm.avail_in = UInt32(filteredSize)
-        while strm.avail_in > 0 {
-            let chunk = min(chunkSize, outCapacity - produced)
-            guard chunk > 0 else { throw CodecError.compressionFailed }
-            strm.next_out = outBound.advanced(by: produced)
-            strm.avail_out = UInt32(chunk)
-            guard deflate(&strm, Z_NO_FLUSH) == Z_OK else {
-                throw CodecError.compressionFailed
-            }
-            produced += chunk - Int(strm.avail_out)
-        }
-        // Flush the pending block and emit the sync marker.
-        // Continue while a call makes progress or exhausts its
-        // output buffer; stop when a call makes no progress
-        // (Z_BUF_ERROR / unchanged produced).
-        while true {
-            let before = produced
-            let chunk = min(chunkSize, outCapacity - produced)
-            guard chunk > 0 else { throw CodecError.compressionFailed }
-            strm.next_out = outBound.advanced(by: produced)
-            strm.avail_out = UInt32(chunk)
-            let ret = deflate(&strm, Z_SYNC_FLUSH)
-            guard ret == Z_OK || ret == Z_BUF_ERROR else {
-                throw CodecError.compressionFailed
-            }
-            produced += chunk - Int(strm.avail_out)
-            if produced == before { break }
-        }
-        guard strm.avail_in == 0 && produced > 0 else {
-            throw CodecError.compressionFailed
-        }
-        // Copy only the compressed bytes and immediately release the much larger
-        // `deflateBound` scratch allocation so parallel stripes don't hold ~34 MiB of slack.
-        return (Data(bytes: outBound, count: produced), adler)
+        return (out, adler)
     }
 
     /// PNG Sub filter (byte 1): first pixel verbatim, every later byte is
