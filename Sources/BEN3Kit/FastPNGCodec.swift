@@ -236,8 +236,7 @@ enum FastPNGCodec {
         guard outCapacity > 0, let outPtr = malloc(outCapacity) else {
             throw CodecError.compressionFailed
         }
-        var transferred = false
-        defer { if !transferred { free(outPtr) } }
+        defer { free(outPtr) }
         let outBound = outPtr.assumingMemoryBound(to: UInt8.self)
         // Every stripe ends with Z_SYNC_FLUSH, never Z_FINISH:
         // deflate() with Z_FINISH and avail_in == 0 returns
@@ -283,9 +282,9 @@ enum FastPNGCodec {
         guard strm.avail_in == 0 && produced > 0 else {
             throw CodecError.compressionFailed
         }
-        // Take ownership of the malloc'd output buffer.
-        transferred = true
-        return (Data(bytesNoCopy: UnsafeMutableRawPointer(outBound), count: produced, deallocator: .free), adler)
+        // Copy only the compressed bytes and immediately release the much larger
+        // `deflateBound` scratch allocation so parallel stripes don't hold ~34 MiB of slack.
+        return (Data(bytes: outBound, count: produced), adler)
     }
 
     /// PNG Sub filter (byte 1): first pixel verbatim, every later byte is

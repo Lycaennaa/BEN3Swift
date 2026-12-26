@@ -662,6 +662,9 @@ final class MetalKernels {
                     }
                     simdgroup_barrier(mem_flags::mem_threadgroup);
                 }
+            } else {
+                // Ensure all lanes finish reading rowS from sgBuf before overwriting it with sgP.
+                simdgroup_barrier(mem_flags::mem_threadgroup);
             }
 
             // P @ V: write P row as half into sgP (aliases sgBuf), load each V tile once for m=0,1.
